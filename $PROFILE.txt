@@ -1,0 +1,2 @@
+```powershell
+$MaximumHistoryCount = 4096
