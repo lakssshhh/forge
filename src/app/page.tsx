@@ -1,13 +1,16 @@
+import { useTRPC } from "@/trpc/client";
+import React from "react";
 
-import {Button} from '@/components/ui/button';
+const Page = () => {
+  const trpc = useTRPC();
+  
+ trpc.hello.queryOptions({ text: "from tRPC" });
 
-export default function Home() {
   return (
-    <div >
-      hello world;
-      <Button>Click me</Button>
+    <div>
+      <h1>tRPC Example</h1>
     </div>
   );
-}
+};
 
- 
+export default Page;
