@@ -1,35 +1,43 @@
-// src/inngest/functions.ts
 import { inngest } from "./client";
-import { createAgent, openai } from '@inngest/agent-kit';
+import { Sandbox } from 'e2b';
+import { getSandbox } from './utils';
 
-const codeWriterAgent = createAgent({
-  name: 'Code writer',
-  system:
-    'You are an expert TypeScript programmer. Given a set of asks, you think step-by-step to plan clean, ' +
-    'idiomatic TypeScript code, with comments and tests as necessary.' +
-    'Do not respond with anything else other than the following XML tags:' +
-    '- If you would like to write code, add all code within the following tags (replace $filename and $contents appropriately):' +
-    "  <file name='$filename.ts'>$contents</file>",
-    model: openai({ model: "gpt-4o", apiKey: process.env.OPENAI_API_KEY }),
-});
+const sandboxTimeout = 5 * 60 * 1000; // 5 minutes
 
 export const processTask = inngest.createFunction(
-  // ✅ Single-object signature — triggers key is correct for this SDK version
   { id: "process-task", triggers: [{ event: "app/task.created" }] },
   async ({ event, step }) => {
-    const result = await step.run("handle-task", async () => {
-      return { processed: true, id: event.data.id };
+
+    // Step 1: Create sandbox
+    const sandboxId = await step.run("create-sandbox", async () => {
+      const sandbox = await Sandbox.create(process.env.E2B_TEMPLATE_ID!, {
+        timeoutMs: sandboxTimeout,
+      });
+      return sandbox.sandboxId;
     });
 
-    // ✅ await the agent call so output is AgentResult, not Promise<AgentResult>
-    const { output } = await codeWriterAgent.run(
-      'Write a typescript function that removes unnecessary whitespace',
-    );
+    // Step 2: Start dev server
+    await step.run("start-dev-server", async () => {
+      const sandbox = await getSandbox(sandboxId);
+      sandbox.commands.run('bash /compile_page.sh', { timeoutMs: 0 }).catch(() => {});
+      await new Promise(r => setTimeout(r, 30000));
+      const check = await sandbox.commands.run(
+        'curl -s -o /dev/null -w "%{http_code}" http://localhost:3000',
+        { timeoutMs: 10000 }
+      );
+      return { status: check.stdout };
+    });
 
-    console.log(output);
+    // Step 3: Get preview URL
+    const previewUrl = await step.run("get-preview-url", async () => {
+      const sandbox = await getSandbox(sandboxId);
+      return `https://${sandbox.getHost(3000)}`;
+    });
 
-    await step.sleep("pause", "1s");
-
-    return { message: `Task ${event.data.id} complete`, result };
+    return { 
+      sandboxId,
+      previewUrl,
+      message: `Task ${event.data.id} complete`
+    };
   }
 );

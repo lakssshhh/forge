@@ -1,10 +1,12 @@
+"use client"
+
 import { useTRPC } from "@/trpc/client";
 import React from "react";
 
 const Page = () => {
   const trpc = useTRPC();
   
- trpc.hello.queryOptions({ text: "from tRPC" });
+  trpc.hello.queryOptions({ text: "from tRPC" });
 
   return (
     <div>

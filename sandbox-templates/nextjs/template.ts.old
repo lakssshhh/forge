@@ -1,0 +1,13 @@
+import { Sandbox } from 'e2b'
+
+// Use Dockerfile approach instead — don't duplicate build steps here
+// Just reference the built image by name after `e2b build`
+export const sandboxConfig = {
+  templateId: 'your-template-id', // replace after running: e2b build
+}
+
+// To create a sandbox at runtime:
+export async function createSandbox() {
+  const sandbox = await Sandbox.create(sandboxConfig.templateId)
+  return sandbox
+}
