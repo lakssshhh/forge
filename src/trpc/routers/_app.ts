@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { baseProcedure, createTRPCRouter } from '../init';
- 
+import { projectsRouter } from '@/modules/projects/server/procedures';
+ import { usageRouter } from '@/modules/usage/server/procedures'; // add if/when this exists
+
 export const appRouter = createTRPCRouter({
   hello: baseProcedure
     .input(
@@ -13,7 +15,9 @@ export const appRouter = createTRPCRouter({
         greeting: `hello ${opts.input.text}`,
       };
     }),
+  projects: projectsRouter,
+  usage: usageRouter, 
 });
- 
+
 // export type definition of API
 export type AppRouter = typeof appRouter;

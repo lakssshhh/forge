@@ -1,22 +1,40 @@
-import { initTRPC, TRPCError } from '@trpc/server';
-import { cache } from 'react';
-import superjson from 'superjson';
-import { auth } from '@clerk/nextjs/server'; // or wherever your auth comes from
+import { initTRPC, TRPCError } from "@trpc/server";
+import { cache } from "react";
+import superjson from "superjson";
+import { auth } from "@clerk/nextjs/server";
 
 export const createTRPCContext = cache(async () => {
   const { userId } = await auth();
-  return { auth: { userId } };
+
+  return {
+    auth: {
+      userId,
+    },
+  };
 });
 
-const t = initTRPC.context<typeof createTRPCContext>().create({
+type Context = Awaited<ReturnType<typeof createTRPCContext>>;
+
+const t = initTRPC.context<Context>().create({
   transformer: superjson,
 });
 
 const isAuthenticated = t.middleware(({ ctx, next }) => {
-  if (!ctx.auth.userId) {
-    throw new TRPCError({ code: 'UNAUTHORIZED' });
+  const { userId } = ctx.auth;
+
+  if (!userId) {
+    throw new TRPCError({
+      code: "UNAUTHORIZED",
+    });
   }
-  return next({ ctx: { auth: ctx.auth } });
+
+  return next({
+    ctx: {
+      auth: {
+        userId,
+      },
+    },
+  });
 });
 
 export const createTRPCRouter = t.router;
