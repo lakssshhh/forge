@@ -68,11 +68,11 @@ export const MessageForm = ({ projectId }: Props) => {
   const [isFocused, setIsFocused] = useState(false);
   const isPending = createMessage.isPending;
   const isButtonDisabled = isPending || !form.formState.isValid;
- const showUsage = true;
+  const showUsage = !!usage;
 
   return (
     <Form {...form}>
-      {showUsage && (
+      {showUsage && usage && (
         <Usage
           points={usage.remainingPoints}
           msBeforeNext={usage.msBeforeNext}

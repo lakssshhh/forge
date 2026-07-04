@@ -1,12 +1,23 @@
 import { z } from "zod";
 import { Sandbox } from 'e2b';
-import { openai, createAgent, createTool, createNetwork, type Tool, createState } from '@inngest/agent-kit';
+import { openai, createAgent, createTool, createNetwork, type Tool, createState, type Message } from '@inngest/agent-kit';
 import { inngest } from "./client";
 import { getSandbox, lastAssistantTextMessageContent } from './utils';
 import { PROMPT } from '../prompt';
 import { prisma } from "../lib/prisma";
 
-const sandboxTimeout = 5 * 60 * 1000;
+const sandboxTimeout = 60 * 60 * 1000; // 1 hour (E2B Hobby tier max)
+
+const FRAGMENT_TITLE_PROMPT = `
+You are an assistant that generates a short, descriptive title for a code fragment based on its summary.
+Respond with only the title text — no quotes, no punctuation at the end, no preamble.
+Keep it to 3-6 words. Example: "Todo app with dark mode".
+`;
+
+const RESPONSE_PROMPT = `
+You are an assistant that writes a short, friendly message to the user describing what was just built,
+based on a technical summary. Respond with 1-2 sentences, conversational tone, no code, no markdown.
+`;
 
 interface AgentState {
   summary: string;
@@ -35,10 +46,38 @@ export const processTask = inngest.createFunction(
       return { status: check.stdout };
     });
 
-    const state = createState<AgentState>({
-      summary: "",
-      files: {},
+    const previousMessages = await step.run("get-previous-messages", async () => {
+      const formattedMessages: Message[] = [];
+
+      const messages = await prisma.message.findMany({
+        where: {
+          projectId: event.data.projectId,
+          type: "RESULT",
+        },
+        orderBy: { createdAt: "desc" },
+        take: 10,
+      });
+
+      for (const message of messages) {
+        formattedMessages.push({
+          type: "text",
+          role: message.role === "ASSISTANT" ? "assistant" : "user",
+          content: message.content,
+        });
+      }
+
+      return formattedMessages.reverse();
     });
+
+    const state = createState<AgentState>(
+      {
+        summary: "",
+        files: {},
+      },
+      {
+        messages: previousMessages,
+      }
+    );
 
     const codeAgent = createAgent<AgentState>({
       name: "code-agent",
@@ -153,7 +192,68 @@ export const processTask = inngest.createFunction(
       },
     });
 
-    const result = await network.run(event.data.prompt, { state });
+    let result: Awaited<ReturnType<typeof network.run>>;
+
+    try {
+      result = await network.run(event.data.prompt, { state });
+    } catch (error) {
+      console.error("Network run failed:", error);
+
+      await step.run("save-error-result", async () => {
+        return await prisma.message.create({
+          data: {
+            projectId: event.data.projectId,
+            content: "Something went wrong. Please try again.",
+            role: "ASSISTANT",
+            type: "ERROR",
+          },
+        });
+      });
+
+      return {
+        sandboxId,
+        error: error instanceof Error ? error.message : "Unknown error",
+        message: `Task ${event.data.id} failed`,
+      };
+    }
+
+    const fragmentTitleGenerator = createAgent({
+      name: "fragment-title-generator",
+      description: "Generates a short title for a code fragment",
+      system: FRAGMENT_TITLE_PROMPT,
+      model: openai({ model: "gpt-4o-mini" }),
+    });
+
+    const responseGenerator = createAgent({
+      name: "response-generator",
+      description: "Generates a friendly response message for the user",
+      system: RESPONSE_PROMPT,
+      model: openai({ model: "gpt-4o-mini" }),
+    });
+
+    const { output: fragmentTitleOutput } = await fragmentTitleGenerator.run(
+      result.state.data.summary
+    );
+
+    const { output: responseOutput } = await responseGenerator.run(
+      result.state.data.summary
+    );
+
+    const generateFragmentTitle = () => {
+      if (fragmentTitleOutput[0]?.type !== "text") return "Generated App";
+      if (Array.isArray(fragmentTitleOutput[0].content)) {
+        return fragmentTitleOutput[0].content.map((t) => t).join("");
+      }
+      return fragmentTitleOutput[0].content;
+    };
+
+    const generateResponse = () => {
+      if (responseOutput[0]?.type !== "text") return "Here's what I built.";
+      if (Array.isArray(responseOutput[0].content)) {
+        return responseOutput[0].content.map((t) => t).join("");
+      }
+      return responseOutput[0].content;
+    };
 
     const previewUrl = await step.run("get-preview-url", async () => {
       const sandbox = await getSandbox(sandboxId);
@@ -180,13 +280,13 @@ export const processTask = inngest.createFunction(
       return await prisma.message.create({
         data: {
           projectId: event.data.projectId,
-          content: result.state.data.summary,
+          content: generateResponse(),
           role: "ASSISTANT",
           type: "RESULT",
           fragment: {
             create: {
               sandboxUrl: previewUrl,
-              title: "Generated App",
+              title: generateFragmentTitle(),
               files: result.state.data.files,
             },
           },

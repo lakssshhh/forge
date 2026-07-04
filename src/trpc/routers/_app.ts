@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { baseProcedure, createTRPCRouter } from '../init';
 import { projectsRouter } from '@/modules/projects/server/procedures';
- import { usageRouter } from '@/modules/usage/server/procedures'; // add if/when this exists
+import { messagesRouter } from '@/modules/messages/server/procedures';
+import { usageRouter } from '@/modules/usage/server/procedures'; // add if/when this exists
 
 export const appRouter = createTRPCRouter({
   hello: baseProcedure
@@ -16,7 +17,8 @@ export const appRouter = createTRPCRouter({
       };
     }),
   projects: projectsRouter,
-  usage: usageRouter, 
+  messages: messagesRouter,
+  usage: usageRouter,
 });
 
 // export type definition of API
