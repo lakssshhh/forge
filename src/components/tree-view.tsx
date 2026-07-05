@@ -91,15 +91,17 @@ const Tree = ({ item, selectedValue, onSelect, parentPath }: TreeProps) => {
         className="group/collapsible [&[data-state=open]>button>svg:first-child]:rotate-90"
         defaultOpen
       >
-        <CollapsibleTrigger asChild>
-          <SidebarMenuButton>
-            <ChevronRightIcon className="transition-transform" />
-            <FolderIcon />
-            <span className="truncate">
-              {name}
-            </span>
-          </SidebarMenuButton>
-        </CollapsibleTrigger>
+        <CollapsibleTrigger
+          render={
+            <SidebarMenuButton>
+              <ChevronRightIcon className="transition-transform" />
+              <FolderIcon />
+              <span className="truncate">
+                {name}
+              </span>
+            </SidebarMenuButton>
+          }
+        />
         <CollapsibleContent>
           <SidebarMenuSub>
             {items.map((subItem, index) => (

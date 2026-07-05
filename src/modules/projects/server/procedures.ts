@@ -1,65 +1,79 @@
 import { z } from "zod";
 import { generateSlug } from "random-word-slugs";
+import { TRPCError } from "@trpc/server";
 
 import { prisma } from "@/lib/prisma";
-import { TRPCError } from "@trpc/server";
 import { inngest } from "@/inngest/client";
-
-import { protectedProcedure, createTRPCRouter } from "@/trpc/init";
 import { consumeCredits } from "@/lib/usage";
+import { protectedProcedure, createTRPCRouter } from "@/trpc/init";
 
 export const projectsRouter = createTRPCRouter({
   getOne: protectedProcedure
-    .input(z.object({
-      id: z.string().min(1, { message: "Id is required" }),
-    }))
+    .input(
+      z.object({
+        id: z.string().min(1, { message: "Id is required" }),
+      }),
+    )
     .query(async ({ input, ctx }) => {
-      const existingProject = await prisma.project.findUnique({
+      console.log("==================================");
+      console.log("🔥 GET ONE EXECUTED");
+      console.log("User ID:", ctx.auth.userId);
+      console.log("Project ID:", input.id);
+
+      const existingProject = await prisma.project.findFirst({
         where: {
           id: input.id,
           userId: ctx.auth.userId,
         },
       });
 
+      console.log("Project Found:", existingProject);
+      console.log("==================================");
+
       if (!existingProject) {
-        throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+        console.log("❌ Project not found");
+
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Project not found",
+        });
       }
+
+      console.log("✅ Returning project");
 
       return existingProject;
     }),
-  getMany: protectedProcedure
-    .query(async ({ ctx }) => {
-      const projects = await prisma.project.findMany({
-        where: {
-          userId: ctx.auth.userId,
-        },
-        orderBy: {
-          updatedAt: "desc",
-        },
-      });
 
-      return projects;
-    }),
+  getMany: protectedProcedure.query(async ({ ctx }) => {
+    return prisma.project.findMany({
+      where: {
+        userId: ctx.auth.userId,
+      },
+      orderBy: {
+        updatedAt: "desc",
+      },
+    });
+  }),
+
   create: protectedProcedure
     .input(
       z.object({
-        value: z.string()
+        value: z
+          .string()
           .min(1, { message: "Value is required" })
-          .max(10000, { message: "Value is too long" })
+          .max(10000, { message: "Value is too long" }),
       }),
     )
     .mutation(async ({ input, ctx }) => {
       try {
         await consumeCredits();
       } catch (error) {
-        if (error instanceof Error) {
-          throw new TRPCError({ code: "BAD_REQUEST", message: "Something went wrong" });
-        } else {
-          throw new TRPCError({
-            code: "TOO_MANY_REQUESTS",
-            message: "You have run out of credits"
-          });
-        }
+        console.error(error);
+
+        throw new TRPCError({
+          code: "TOO_MANY_REQUESTS",
+          message: "You have run out of credits",
+        });
       }
 
       const createdProject = await prisma.project.create({
@@ -73,9 +87,9 @@ export const projectsRouter = createTRPCRouter({
               content: input.value,
               role: "USER",
               type: "RESULT",
-            }
-          }
-        }
+            },
+          },
+        },
       });
 
       await inngest.send({

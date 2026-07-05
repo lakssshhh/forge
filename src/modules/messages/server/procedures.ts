@@ -41,7 +41,7 @@ export const messagesRouter = createTRPCRouter({
       }),
     )
     .mutation(async ({ input, ctx }) => {
-      const existingProject = await prisma.project.findUnique({
+      const existingProject = await prisma.project.findFirst({
         where: {
           id: input.projectId,
           userId: ctx.auth.userId,

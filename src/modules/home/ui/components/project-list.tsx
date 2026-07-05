@@ -30,33 +30,32 @@ export const ProjectsList = () => {
           </div>
         )}
         {projects?.map((project) => (
-          <Button
-            key={project.id}
-            variant="outline"
-            className="font-normal h-auto justify-start w-full text-start p-4"
-            asChild
-          >
-            <Link href={`/projects/${project.id}`}>
-              <div className="flex items-center gap-x-4">
-                <Image
-                  src="/logo.svg"
-                  alt="forges"
-                  width={32}
-                  height={32}
-                  className="object-contain"
-                />
-                <div className="flex flex-col">
-                  <h3 className="truncate font-medium">
-                    {project.name}
-                  </h3>
-                  <p className="text-sm text-muted-foreground">
-                    {formatDistanceToNow(project.updatedAt, {
-                      addSuffix: true,
-                    })}
-                  </p>
-                </div>
+         <Button
+  key={project.id}
+  variant="outline"
+  className="font-normal h-auto justify-start w-full text-start p-4"
+  nativeButton={false}
+  render={<Link href={`/projects/${project.id}`} />}
+>
+            <div className="flex items-center gap-x-4">
+              <Image
+                src="/logo.svg"
+                alt="forges"
+                width={32}
+                height={32}
+                className="object-contain"
+              />
+              <div className="flex flex-col">
+                <h3 className="truncate font-medium">
+                  {project.name}
+                </h3>
+                <p className="text-sm text-muted-foreground">
+                  {formatDistanceToNow(project.updatedAt, {
+                    addSuffix: true,
+                  })}
+                </p>
               </div>
-            </Link>
+            </div>
           </Button>
         ))}
       </div>

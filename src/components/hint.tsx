@@ -23,9 +23,7 @@ export const Hint = ({
   return (
     <TooltipProvider>
       <Tooltip>
-        <TooltipTrigger asChild>
-          {children}
-        </TooltipTrigger>
+        <TooltipTrigger render={children as React.ReactElement} />
         <TooltipContent side={side} align={align}>
           <p>{text}</p>
         </TooltipContent>

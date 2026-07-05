@@ -18,7 +18,7 @@ import {
 
 import { FragmentWeb } from "../components/fragment-web";
 import { ProjectHeader } from "../components/project-header";
-import { MessagesContainer } from "../components/messages-container";
+import { MessagesContainer } from "../components/message-container";
 import { ErrorBoundary } from "react-error-boundary";
 
 interface Props {
@@ -34,7 +34,7 @@ export const ProjectView = ({ projectId }: Props) => {
 
   return (
     <div className="h-screen">
-      <ResizablePanelGroup direction="horizontal">
+      <ResizablePanelGroup orientation="horizontal">
         <ResizablePanel
           defaultSize={35}
           minSize={20}
@@ -77,11 +77,14 @@ export const ProjectView = ({ projectId }: Props) => {
               </TabsList>
               <div className="ml-auto flex items-center gap-x-2">
                 {!hasProAccess && (
-                  <Button asChild size="sm" variant="tertiary">
-                    <Link href="/pricing">
-                      <CrownIcon /> Upgrade
-                    </Link>
-                  </Button>
+                  <Button
+                    size="sm"
+                    variant="tertiary"
+                    nativeButton={false}
+                    render={<Link href="/pricing" />}
+                  >
+  <CrownIcon /> Upgrade
+</Button>
                 )}
                 <UserControl />
               </div>

@@ -31,6 +31,7 @@ export const ProjectForm = () => {
   const queryClient = useQueryClient();
   const form = useForm<z.infer<typeof formSchema>>({
     resolver: zodResolver(formSchema),
+    mode: "onChange",
     defaultValues: {
       value: "",
     },
@@ -117,6 +118,7 @@ export const ProjectForm = () => {
               &nbsp;to submit
             </div>
             <Button
+              type="submit"
               disabled={isButtonDisabled}
               className={cn(
                 "size-8 rounded-full",
@@ -135,6 +137,7 @@ export const ProjectForm = () => {
           {PROJECT_TEMPLATES.map((template) => (
             <Button 
               key={template.title}
+              type="button"
               variant="outline"
               size="sm"
               className="bg-white dark:bg-sidebar"

@@ -19,6 +19,13 @@ You are an assistant that writes a short, friendly message to the user describin
 based on a technical summary. Respond with 1-2 sentences, conversational tone, no code, no markdown.
 `;
 
+// Shared Azure OpenAI config so all 3 agents point at the same deployment
+const azureModelConfig = {
+  model: process.env.AZURE_OPENAI_DEPLOYMENT!,
+  apiKey: process.env.AZURE_OPENAI_API_KEY,
+  baseUrl: process.env.AZURE_OPENAI_BASE_URL,
+};
+
 interface AgentState {
   summary: string;
   files: { [path: string]: string };
@@ -84,7 +91,7 @@ export const processTask = inngest.createFunction(
       description: "An expert coding agent",
       system: PROMPT,
       model: openai({
-        model: "gpt-4o",
+        ...azureModelConfig,
         defaultParameters: {
           temperature: 0.1,
         },
@@ -221,14 +228,14 @@ export const processTask = inngest.createFunction(
       name: "fragment-title-generator",
       description: "Generates a short title for a code fragment",
       system: FRAGMENT_TITLE_PROMPT,
-      model: openai({ model: "gpt-4o-mini" }),
+      model: openai(azureModelConfig),
     });
 
     const responseGenerator = createAgent({
       name: "response-generator",
       description: "Generates a friendly response message for the user",
       system: RESPONSE_PROMPT,
-      model: openai({ model: "gpt-4o-mini" }),
+      model: openai(azureModelConfig),
     });
 
     const { output: fragmentTitleOutput } = await fragmentTitleGenerator.run(

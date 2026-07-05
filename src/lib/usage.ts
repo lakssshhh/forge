@@ -3,7 +3,7 @@ import { RateLimiterPrisma } from "rate-limiter-flexible";
 
 import { prisma } from "@/lib/prisma";
 
-const FREE_POINTS = 2;
+const FREE_POINTS = 6;
 const PRO_POINTS = 100;
 const DURATION = 30 * 24 * 60 * 60; // 30 days
 const GENERATION_COST = 1;
