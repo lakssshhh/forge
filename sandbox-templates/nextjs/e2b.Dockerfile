@@ -24,6 +24,9 @@ RUN npx --yes shadcn@4.11.0 init --yes -b neutral --force \
 RUN mv /home/user/nextjs-app/* /home/user/ \
     && rm -rf /home/user/nextjs-app
 
+# Copy the use-client enforcement script to project root
+COPY ensure-use-client.cjs /home/user/ensure-use-client.cjs
+
 RUN chown -R user:user /home/user
 
 USER user

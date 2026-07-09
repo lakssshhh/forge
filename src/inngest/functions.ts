@@ -19,11 +19,11 @@ You are an assistant that writes a short, friendly message to the user describin
 based on a technical summary. Respond with 1-2 sentences, conversational tone, no code, no markdown.
 `;
 
-// Shared Azure OpenAI config so all 3 agents point at the same deployment
-const azureModelConfig = {
-  model: process.env.AZURE_OPENAI_DEPLOYMENT!,
-  apiKey: process.env.AZURE_OPENAI_API_KEY,
-  baseUrl: process.env.AZURE_OPENAI_BASE_URL,
+// Shared Groq config so all 3 agents point at the same deployment
+const groqModelConfig = {
+  model: "llama-3.3-70b-versatile",
+  apiKey: process.env.GROQ_API_KEY!,
+  baseUrl: "https://api.groq.com/openai/v1",
 };
 
 interface AgentState {
@@ -91,7 +91,7 @@ export const processTask = inngest.createFunction(
       description: "An expert coding agent",
       system: PROMPT,
       model: openai({
-        ...azureModelConfig,
+        ...groqModelConfig,
         defaultParameters: {
           temperature: 0.1,
         },
@@ -176,6 +176,11 @@ export const processTask = inngest.createFunction(
         onResponse: async ({ result, network }) => {
           const lastAssistantMessageText = lastAssistantTextMessageContent(result);
 
+          console.log("================================");
+          console.log("Assistant Response:");
+          console.log(lastAssistantMessageText);
+          console.log("================================");
+
           if (lastAssistantMessageText && network) {
             if (lastAssistantMessageText.includes("<task_summary>")) {
               network.state.data.summary = lastAssistantMessageText;
@@ -202,7 +207,14 @@ export const processTask = inngest.createFunction(
     let result: Awaited<ReturnType<typeof network.run>>;
 
     try {
+      console.log("🚀 Starting agent...");
+
       result = await network.run(event.data.prompt, { state });
+
+      console.log("✅ Agent finished");
+      console.log("Result output:", result.output);
+      console.log("Summary:", result.state.data.summary);
+
     } catch (error) {
       console.error("Network run failed:", error);
 
@@ -224,18 +236,53 @@ export const processTask = inngest.createFunction(
       };
     }
 
+    // ---------------------------------------------------------------------
+    // DETERMINISTIC "use client" BACKSTOP
+    // Runs unconditionally after every successful agent run, regardless of
+    // whether the agent remembered to add the directive itself. This is not
+    // part of the agent's tool set — it's a pipeline-level guarantee.
+    // ---------------------------------------------------------------------
+    await step.run("ensure-use-client", async () => {
+      const sandbox = await getSandbox(sandboxId);
+
+      // Confirmed from template.ts: create-next-app output is moved so that
+      // app/, components/, lib/ live directly under /home/user.
+      const projectRoot = "/home/user";
+
+      const validation = await sandbox.commands
+        .run(`node /home/user/ensure-use-client.cjs ${projectRoot}`, {
+          timeoutMs: 30000,
+        })
+        .catch((e) => ({ stdout: "", stderr: String(e), exitCode: 1 }));
+
+      console.log("ensure-use-client stdout:", validation.stdout);
+      if (validation.stderr) {
+        console.log("ensure-use-client stderr:", validation.stderr);
+      }
+
+      return validation.stdout;
+    });
+    await step.run("debug-list-files", async () => {
+      const sandbox = await getSandbox(sandboxId);
+      const result = await sandbox.commands.run(
+        "find /home/user -maxdepth 3 -not -path '*/node_modules/*' -not -path '*/.next/*'"
+      );
+      console.log("SANDBOX FILE TREE:\n", result.stdout);
+      return result.stdout;
+    });
+
     const fragmentTitleGenerator = createAgent({
       name: "fragment-title-generator",
       description: "Generates a short title for a code fragment",
       system: FRAGMENT_TITLE_PROMPT,
-      model: openai(azureModelConfig),
+      model: openai(groqModelConfig),
     });
 
     const responseGenerator = createAgent({
       name: "response-generator",
       description: "Generates a friendly response message for the user",
       system: RESPONSE_PROMPT,
-      model: openai(azureModelConfig),
+      model: openai(groqModelConfig),
     });
 
     const { output: fragmentTitleOutput } = await fragmentTitleGenerator.run(
