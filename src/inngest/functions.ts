@@ -212,7 +212,7 @@ export const processTask = inngest.createFunction(
       result = await network.run(event.data.prompt, { state });
 
       console.log("✅ Agent finished");
-      console.log("Result output:", result.output);
+     
       console.log("Summary:", result.state.data.summary);
 
     } catch (error) {
