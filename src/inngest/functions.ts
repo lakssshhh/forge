@@ -21,7 +21,7 @@ based on a technical summary. Respond with 1-2 sentences, conversational tone, n
 
 // Shared Groq config so all 3 agents point at the same deployment
 const groqModelConfig = {
-  model: "llama-3.3-70b-versatile",
+  model: "openai/gpt-oss-120b",
   apiKey: process.env.GROQ_API_KEY!,
   baseUrl: "https://api.groq.com/openai/v1",
 };
