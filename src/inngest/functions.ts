@@ -21,7 +21,7 @@ based on a technical summary. Respond with 1-2 sentences, conversational tone, n
 
 // Shared Gemini config so all 3 agents point at the same deployment
 const geminiModelConfig = {
-  model: "gemini-2.5-flash",
+  model: "gemini-3.6-flash",
   apiKey: process.env.GEMINI_API_KEY!,
 };
 
