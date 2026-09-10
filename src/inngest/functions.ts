@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Sandbox } from 'e2b';
-import { openai, createAgent, createTool, createNetwork, type Tool, createState, type Message } from '@inngest/agent-kit';
+import { gemini, createAgent, createTool, createNetwork, type Tool, createState, type Message } from '@inngest/agent-kit';
 import { inngest } from "./client";
 import { getSandbox, lastAssistantTextMessageContent } from './utils';
 import { PROMPT } from '../prompt';
@@ -19,11 +19,10 @@ You are an assistant that writes a short, friendly message to the user describin
 based on a technical summary. Respond with 1-2 sentences, conversational tone, no code, no markdown.
 `;
 
-// Shared Groq config so all 3 agents point at the same deployment
-const groqModelConfig = {
-  model: "qwen/qwen3.6-27b",
-  apiKey: process.env.GROQ_API_KEY!,
-  baseUrl: "https://api.groq.com/openai/v1",
+// Shared Gemini config so all 3 agents point at the same deployment
+const geminiModelConfig = {
+  model: "gemini-2.5-flash",
+  apiKey: process.env.GEMINI_API_KEY!,
 };
 
 interface AgentState {
@@ -90,10 +89,12 @@ export const processTask = inngest.createFunction(
       name: "code-agent",
       description: "An expert coding agent",
       system: PROMPT,
-      model: openai({
-        ...groqModelConfig,
+      model: gemini({
+        ...geminiModelConfig,
         defaultParameters: {
-          temperature: 0.1,
+          generationConfig: {
+            temperature: 0.1,
+          },
         },
       }),
       tools: [
@@ -275,14 +276,14 @@ export const processTask = inngest.createFunction(
       name: "fragment-title-generator",
       description: "Generates a short title for a code fragment",
       system: FRAGMENT_TITLE_PROMPT,
-      model: openai(groqModelConfig),
+      model: gemini(geminiModelConfig),
     });
 
     const responseGenerator = createAgent({
       name: "response-generator",
       description: "Generates a friendly response message for the user",
       system: RESPONSE_PROMPT,
-      model: openai(groqModelConfig),
+      model: gemini(geminiModelConfig),
     });
 
     const { output: fragmentTitleOutput } = await fragmentTitleGenerator.run(
