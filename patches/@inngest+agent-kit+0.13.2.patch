@@ -1,0 +1,22 @@
+diff --git a/node_modules/@inngest/agent-kit/dist/chunk-BSWKEFTT.js b/node_modules/@inngest/agent-kit/dist/chunk-BSWKEFTT.js
+index 50538d4..67e6ea7 100644
+--- a/node_modules/@inngest/agent-kit/dist/chunk-BSWKEFTT.js
++++ b/node_modules/@inngest/agent-kit/dist/chunk-BSWKEFTT.js
+@@ -667,7 +667,8 @@ var responseParser4 = (input) => {
+               name: content.functionCall.name,
+               input: content.functionCall.args,
+               type: "tool",
+-              id: content.functionCall.name
++              id: content.functionCall.name,
++              thought_signature: content.thoughtSignature
+             }
+           ]
+         });
+@@ -731,6 +732,7 @@ var messageToContent = (m) => {
+           return {
+             role: "model",
+             parts: [
++              ...(m.tools[0].thought_signature ? [{ thought_signature: m.tools[0].thought_signature }] : []),
+               {
+                 functionCall: {
+                   name: m.tools[0].name,
