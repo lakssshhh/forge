@@ -25,6 +25,41 @@ const geminiModelConfig = {
   apiKey: process.env.GEMINI_API_KEY!,
 };
 
+// Mirrors the direct-fetch branch in @inngest/agent-kit so Gemini calls run
+// from the function's own runtime instead of Inngest Cloud's AI gateway,
+// which 403s despite the key being valid.
+interface DirectAiModel {
+  url?: string;
+  format?: string;
+  authKey?: string;
+  onCall?: (model: DirectAiModel, body: unknown) => void;
+}
+
+async function directAiRequest(model: DirectAiModel, body: unknown) {
+  const modelCopy = { ...model };
+  model.onCall?.(modelCopy, body);
+  const url = new URL(modelCopy.url || "");
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  switch (modelCopy.format) {
+    case "openai-chat":
+      headers["Authorization"] = `Bearer ${modelCopy.authKey ?? ""}`;
+      break;
+    case "azure-openai":
+      headers["api-key"] = modelCopy.authKey ?? "";
+      break;
+    case "anthropic":
+      headers["x-api-key"] = modelCopy.authKey ?? "";
+      headers["anthropic-version"] = "2023-06-01";
+      break;
+  }
+  const res = await fetch(url.toString(), {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
 interface AgentState {
   summary: string;
   files: { [path: string]: string };
@@ -204,6 +239,14 @@ export const processTask = inngest.createFunction(
         return codeAgent;
       },
     });
+
+    (step.ai as unknown as {
+      infer: (
+        stepID: string,
+        options: { model: DirectAiModel; body: unknown }
+      ) => Promise<unknown>;
+    }).infer = (stepID, options) =>
+      step.run(stepID, () => directAiRequest(options.model, options.body));
 
     let result: Awaited<ReturnType<typeof network.run>>;
 
