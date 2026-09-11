@@ -35,9 +35,39 @@ interface DirectAiModel {
   onCall?: (model: DirectAiModel, body: unknown) => void;
 }
 
+// Gemini 3.x requires every assistant functionCall part to be echoed back with
+// its `thought_signature`. @inngest/agent-kit@0.13.2 drops these, so we track
+// them here and inject them into the request body directly (the node_modules
+// patch covers the same path; this guarantees it regardless of deployment).
+const lastModelFunctionCallSignatures: string[] = [];
+
+interface GeminiRequestContent {
+  role?: string;
+  parts?: Array<{ functionCall?: unknown; thought_signature?: string }>;
+}
+
+interface GeminiResponse {
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ functionCall?: unknown; thoughtSignature?: string }>;
+    };
+  }>;
+}
+
 async function directAiRequest(model: DirectAiModel, body: unknown) {
   const modelCopy = { ...model };
   model.onCall?.(modelCopy, body);
+
+  const bodyWithContents = body as { contents?: GeminiRequestContent[] };
+  for (const content of bodyWithContents?.contents || []) {
+    if (content?.role !== "model") continue;
+    for (const part of content?.parts || []) {
+      if (part?.functionCall && !part.thought_signature && lastModelFunctionCallSignatures.length > 0) {
+        part.thought_signature = lastModelFunctionCallSignatures.shift();
+      }
+    }
+  }
+
   const url = new URL(modelCopy.url || "");
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   switch (modelCopy.format) {
@@ -57,7 +87,18 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
     headers,
     body: JSON.stringify(body),
   });
-  return res.json();
+  const result = await res.json();
+
+  const geminiResult = result as GeminiResponse;
+  for (const candidate of geminiResult?.candidates || []) {
+    for (const part of candidate?.content?.parts || []) {
+      if (part?.functionCall && part.thoughtSignature) {
+        lastModelFunctionCallSignatures.push(part.thoughtSignature);
+      }
+    }
+  }
+
+  return result;
 }
 
 interface AgentState {
