@@ -36,6 +36,16 @@ interface DirectAiModel {
   onCall?: (model: DirectAiModel, body: unknown) => void;
 }
 
+// Free-tier Groq orgs cap tool-capable models at 8K tokens/min, and every
+// model request re-sends the full conversation, so 429s are common. Keep tool
+// payloads bounded and retry once with backoff on 429.
+const MAX_TOOL_OUTPUT_CHARS = 3000;
+
+function truncate(text: string, limit = MAX_TOOL_OUTPUT_CHARS) {
+  if (text.length <= limit) return text;
+  return text.slice(0, limit) + `\n... [truncated ${text.length - limit} chars]`;
+}
+
 async function directAiRequest(model: DirectAiModel, body: unknown) {
   const modelCopy = { ...model };
   model.onCall?.(modelCopy, body);
@@ -54,12 +64,44 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
       headers["anthropic-version"] = "2023-06-01";
       break;
   }
-  const res = await fetch(url.toString(), {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-  });
-  return res.json();
+  const bodyStr = JSON.stringify(body);
+
+  const MAX_ATTEMPTS = 2;
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const res = await fetch(url.toString(), {
+      method: "POST",
+      headers,
+      body: bodyStr,
+    });
+    if (res.ok) return res.json();
+
+    const text = await res.text();
+
+    if (res.status === 429 && attempt < MAX_ATTEMPTS - 1) {
+      const retryAfter = res.headers.get("retry-after");
+      let waitMs = 25000;
+      if (retryAfter) {
+        const seconds = Number(retryAfter);
+        if (!Number.isNaN(seconds)) waitMs = seconds * 1000;
+      } else {
+        const match = text.match(/try again in ([\d.]+)s/i);
+        if (match) waitMs = Math.ceil(Number(match[1]) * 1000);
+      }
+      // Keeps the sleep inside one step.run well under Vercel's ~60s cap.
+      waitMs = Math.min(waitMs + 1000, 30000);
+      console.log(
+        `Groq rate limit hit; retrying in ${Math.round(waitMs / 1000)}s`
+      );
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
+    }
+
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`AI request failed (${res.status}): ${text.slice(0, 200)}`);
+    }
+  }
 }
 
 interface AgentState {
@@ -98,7 +140,7 @@ export const processTask = inngest.createFunction(
           type: "RESULT",
         },
         orderBy: { createdAt: "desc" },
-        take: 10,
+        take: 3,
       });
 
       for (const message of messages) {
@@ -148,10 +190,10 @@ export const processTask = inngest.createFunction(
                   onStdout: (data: string) => { buffers.stdout += data; },
                   onStderr: (data: string) => { buffers.stderr += data; },
                 });
-                return result.stdout;
+                return truncate(result.stdout, MAX_TOOL_OUTPUT_CHARS);
               } catch (e) {
                 console.error(`Command failed: ${e}\nstdout: ${buffers.stdout}\nstderr: ${buffers.stderr}`);
-                return `Command failed: ${e}\nstdout: ${buffers.stdout}\nstderr: ${buffers.stderr}`;
+                return `Command failed: ${e}\nstdout: ${truncate(buffers.stdout, MAX_TOOL_OUTPUT_CHARS)}\nstderr: ${truncate(buffers.stderr, MAX_TOOL_OUTPUT_CHARS)}`;
               }
             });
           },
@@ -198,7 +240,7 @@ export const processTask = inngest.createFunction(
                 const contents = [];
                 for (const file of files) {
                   const content = await sandbox.files.read(file);
-                  contents.push({ path: file, content });
+                  contents.push({ path: file, content: truncate(content, MAX_TOOL_OUTPUT_CHARS) });
                 }
                 return JSON.stringify(contents);
               } catch (e) {
