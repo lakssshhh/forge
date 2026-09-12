@@ -35,38 +35,112 @@ interface DirectAiModel {
   onCall?: (model: DirectAiModel, body: unknown) => void;
 }
 
-// Gemini 3.x requires every assistant functionCall part to be echoed back with
-// its `thought_signature`. @inngest/agent-kit@0.13.2 drops these, so we track
-// them here and inject them into the request body directly (the node_modules
-// patch covers the same path; this guarantees it regardless of deployment).
-const lastModelFunctionCallSignatures: string[] = [];
+// Gemini 3.x requires every step's FIRST assistant functionCall part to be
+// echoed back with its `thought_signature` (snake_case in requests, camelCase
+// in responses). @inngest/agent-kit@0.13.2 predates this: it drops signatures,
+// and it splits one parallel function-call response into N separate content
+// blocks, which Gemini 3 rejects because each block must carry exactly one
+// signature on its first functionCall part. We normalize the request body here,
+// right before it hits the wire. The bridge is scoped per network run so
+// concurrent tasks can never cross-contaminate each other's signatures.
+interface GeminiRequestPart {
+  text?: string;
+  functionCall?: unknown;
+  functionResponse?: unknown;
+  thought_signature?: string;
+}
 
 interface GeminiRequestContent {
   role?: string;
-  parts?: Array<{ functionCall?: unknown; thought_signature?: string }>;
+  parts?: GeminiRequestPart[];
 }
 
-interface GeminiResponse {
-  candidates?: Array<{
-    content?: {
-      parts?: Array<{ functionCall?: unknown; thoughtSignature?: string }>;
-    };
-  }>;
+interface GeminiResponsePart {
+  text?: string;
+  functionCall?: unknown;
+  thoughtSignature?: string;
 }
 
-async function directAiRequest(model: DirectAiModel, body: unknown) {
+function isFunctionCallOnlyBlock(content: GeminiRequestContent): boolean {
+  if (!content) return false;
+  return (
+    content.role === "model" &&
+    Array.isArray(content.parts) &&
+    content.parts.length > 0 &&
+    content.parts.every((part) => Boolean(part.functionCall))
+  );
+}
+
+function createThoughtSignatureBridge() {
+  // Signatures collected from the most recent model response, not yet replayed.
+  let pending: string[] = [];
+
+  return {
+    collect(result: unknown) {
+      const geminiResult = result as {
+        candidates?: Array<{ content?: { parts?: GeminiResponsePart[] } }>;
+      };
+      pending = [];
+      for (const candidate of geminiResult?.candidates ?? []) {
+        for (const part of candidate?.content?.parts ?? []) {
+          if (part.functionCall && part.thoughtSignature) {
+            pending.push(part.thoughtSignature);
+          }
+        }
+      }
+      if (pending.length > 0) {
+        console.log(`Captured ${pending.length} Gemini thought_signature(s).`);
+      }
+    },
+
+    apply(body: unknown) {
+      const bodyWithContents = body as { contents?: GeminiRequestContent[] };
+      const contents = bodyWithContents?.contents ?? [];
+
+      // Normalize: merge consecutive single-functionCall model blocks (which
+      // come from one parallel response) back into a single "step" so the one
+      // thought_signature Gemini attached to the first call is valid for the
+      // whole block. Sequential steps are separated by functionResponse blocks,
+      // so they are never merged and each keeps its own signature.
+      const normalized: GeminiRequestContent[] = [];
+      for (const content of contents) {
+        const prev = normalized[normalized.length - 1];
+        if (isFunctionCallOnlyBlock(content) && isFunctionCallOnlyBlock(prev)) {
+          prev.parts!.push({ functionCall: content.parts![0].functionCall });
+        } else {
+          normalized.push({ ...content, parts: [...(content.parts ?? [])] });
+        }
+      }
+
+      // Replay the last response's signatures onto the FIRST functionCall part
+      // of each step that is still missing one. Parallel siblings deliberately
+      // stay unsigned after the first, matching what the API returned.
+      const queue = pending;
+      pending = [];
+      for (const content of normalized) {
+        if (content.role !== "model") continue;
+        const first = content.parts?.[0];
+        if (first?.functionCall && !first.thought_signature && queue.length > 0) {
+          first.thought_signature = queue.shift();
+        }
+      }
+
+      // Unconsumed signatures are kept until the next response replaces them.
+      pending = queue;
+      bodyWithContents.contents = normalized;
+    },
+  };
+}
+
+async function directAiRequest(
+  model: DirectAiModel,
+  body: unknown,
+  bridge: ReturnType<typeof createThoughtSignatureBridge>
+) {
+  bridge.apply(body);
+
   const modelCopy = { ...model };
   model.onCall?.(modelCopy, body);
-
-  const bodyWithContents = body as { contents?: GeminiRequestContent[] };
-  for (const content of bodyWithContents?.contents || []) {
-    if (content?.role !== "model") continue;
-    for (const part of content?.parts || []) {
-      if (part?.functionCall && !part.thought_signature && lastModelFunctionCallSignatures.length > 0) {
-        part.thought_signature = lastModelFunctionCallSignatures.shift();
-      }
-    }
-  }
 
   const url = new URL(modelCopy.url || "");
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -89,14 +163,7 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
   });
   const result = await res.json();
 
-  const geminiResult = result as GeminiResponse;
-  for (const candidate of geminiResult?.candidates || []) {
-    for (const part of candidate?.content?.parts || []) {
-      if (part?.functionCall && part.thoughtSignature) {
-        lastModelFunctionCallSignatures.push(part.thoughtSignature);
-      }
-    }
-  }
+  bridge.collect(result);
 
   return result;
 }
@@ -281,13 +348,17 @@ export const processTask = inngest.createFunction(
       },
     });
 
+    const thoughtSignatureBridge = createThoughtSignatureBridge();
+
     (step.ai as unknown as {
       infer: (
         stepID: string,
         options: { model: DirectAiModel; body: unknown }
       ) => Promise<unknown>;
     }).infer = (stepID, options) =>
-      step.run(stepID, () => directAiRequest(options.model, options.body));
+      step.run(stepID, () =>
+        directAiRequest(options.model, options.body, thoughtSignatureBridge)
+      );
 
     let result: Awaited<ReturnType<typeof network.run>>;
 
