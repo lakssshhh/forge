@@ -35,14 +35,15 @@ interface DirectAiModel {
   onCall?: (model: DirectAiModel, body: unknown) => void;
 }
 
-// Gemini 3.x requires every step's FIRST assistant functionCall part to be
+// Gemini 3.x requires each step's FIRST assistant functionCall part to be
 // echoed back with its `thought_signature` (snake_case in requests, camelCase
-// in responses). @inngest/agent-kit@0.13.2 predates this: it drops signatures,
-// and it splits one parallel function-call response into N separate content
+// in responses). @inngest/agent-kit@0.13.2 predates this: it drops signatures
+// and splits one parallel function-call response into N separate content
 // blocks, which Gemini 3 rejects because each block must carry exactly one
 // signature on its first functionCall part. We normalize the request body here,
-// right before it hits the wire. The bridge is scoped per network run so
-// concurrent tasks can never cross-contaminate each other's signatures.
+// right before it hits the wire. The bridge is scoped per network run and
+// rebuilds every required signature from the raw responses it sees, so it works
+// without patching node_modules (no postinstall fragility on Vercel).
 interface GeminiRequestPart {
   text?: string;
   functionCall?: unknown;
@@ -72,24 +73,30 @@ function isFunctionCallOnlyBlock(content: GeminiRequestContent): boolean {
 }
 
 function createThoughtSignatureBridge() {
-  // Signatures collected from the most recent model response, not yet replayed.
-  let pending: string[] = [];
+  // One entry per model function-call response, in conversation order. Each
+  // response contributes exactly one batch; the batch carries the signature
+  // Gemini attached to its FIRST functionCall part (parallel siblings come back
+  // unsigned and stay unsigned).
+  const batches: Array<{ signature?: string }> = [];
 
   return {
     collect(result: unknown) {
       const geminiResult = result as {
         candidates?: Array<{ content?: { parts?: GeminiResponsePart[] } }>;
       };
-      pending = [];
-      for (const candidate of geminiResult?.candidates ?? []) {
-        for (const part of candidate?.content?.parts ?? []) {
-          if (part.functionCall && part.thoughtSignature) {
-            pending.push(part.thoughtSignature);
-          }
-        }
-      }
-      if (pending.length > 0) {
-        console.log(`Captured ${pending.length} Gemini thought_signature(s).`);
+      const parts = (geminiResult?.candidates ?? []).flatMap(
+        (candidate) => candidate?.content?.parts ?? []
+      );
+      if (parts.some((part) => part.functionCall)) {
+        const signature = parts.find(
+          (part) => part.functionCall && part.thoughtSignature
+        )?.thoughtSignature;
+        batches.push({ signature });
+        console.log(
+          `Captured Gemini thought_signature, batch #${batches.length}${
+            signature ? "" : " (none on first call)"
+          }.`
+        );
       }
     },
 
@@ -98,7 +105,7 @@ function createThoughtSignatureBridge() {
       const contents = bodyWithContents?.contents ?? [];
 
       // Normalize: merge consecutive single-functionCall model blocks (which
-      // come from one parallel response) back into a single "step" so the one
+      // came from one parallel response) back into a single "step" so the one
       // thought_signature Gemini attached to the first call is valid for the
       // whole block. Sequential steps are separated by functionResponse blocks,
       // so they are never merged and each keeps its own signature.
@@ -112,21 +119,25 @@ function createThoughtSignatureBridge() {
         }
       }
 
-      // Replay the last response's signatures onto the FIRST functionCall part
-      // of each step that is still missing one. Parallel siblings deliberately
-      // stay unsigned after the first, matching what the API returned.
-      const queue = pending;
-      pending = [];
-      for (const content of normalized) {
-        if (content.role !== "model") continue;
-        const first = content.parts?.[0];
-        if (first?.functionCall && !first.thought_signature && queue.length > 0) {
-          first.thought_signature = queue.shift();
+      // Replay each batch's signature onto the first functionCall part of the
+      // merged block that produced it. Blocks are aligned to batches from the
+      // tail so history trimming at the front of the conversation cannot
+      // scramble which signature belongs to which call.
+      const fcBlocks = normalized.filter(
+        (content) =>
+          content.role === "model" &&
+          (content.parts ?? []).some((part) => part.functionCall)
+      );
+      const needed = Math.min(fcBlocks.length, batches.length);
+      for (let i = 0; i < needed; i++) {
+        const block = fcBlocks[fcBlocks.length - 1 - i];
+        const batch = batches[batches.length - 1 - i];
+        const first = block.parts?.find((part) => part.functionCall);
+        if (first && batch.signature && !first.thought_signature) {
+          first.thought_signature = batch.signature;
         }
       }
 
-      // Unconsumed signatures are kept until the next response replaces them.
-      pending = queue;
       bodyWithContents.contents = normalized;
     },
   };
