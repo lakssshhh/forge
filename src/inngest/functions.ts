@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Sandbox } from 'e2b';
-import { gemini, createAgent, createTool, createNetwork, type Tool, createState, type Message } from '@inngest/agent-kit';
+import { openai, createAgent, createTool, createNetwork, type Tool, createState, type Message } from '@inngest/agent-kit';
 import { inngest } from "./client";
 import { getSandbox, lastAssistantTextMessageContent } from './utils';
 import { PROMPT } from '../prompt';
@@ -19,15 +19,16 @@ You are an assistant that writes a short, friendly message to the user describin
 based on a technical summary. Respond with 1-2 sentences, conversational tone, no code, no markdown.
 `;
 
-// Shared Gemini config so all 3 agents point at the same deployment
-const geminiModelConfig = {
-  model: "gemini-3.6-flash",
-  apiKey: process.env.GEMINI_API_KEY!,
+// Shared Groq config so all 3 agents point at the same model deployment
+const groqModelConfig = {
+  model: "meta-llama/llama-4-scout-17b-16e-instruct",
+  apiKey: process.env.GROQ_API_KEY!,
+  baseUrl: "https://api.groq.com/openai/v1/",
 };
 
-// Mirrors the direct-fetch branch in @inngest/agent-kit so Gemini calls run
+// Mirrors the direct-fetch branch in @inngest/agent-kit so model calls run
 // from the function's own runtime instead of Inngest Cloud's AI gateway,
-// which 403s despite the key being valid.
+// which fails on this project's model providers.
 interface DirectAiModel {
   url?: string;
   format?: string;
@@ -35,121 +36,7 @@ interface DirectAiModel {
   onCall?: (model: DirectAiModel, body: unknown) => void;
 }
 
-// Gemini 3.x requires each step's FIRST assistant functionCall part to be
-// echoed back with its `thought_signature` (snake_case in requests, camelCase
-// in responses). @inngest/agent-kit@0.13.2 predates this: it drops signatures
-// and splits one parallel function-call response into N separate content
-// blocks, which Gemini 3 rejects because each block must carry exactly one
-// signature on its first functionCall part. We normalize the request body here,
-// right before it hits the wire. The bridge is scoped per network run and
-// rebuilds every required signature from the raw responses it sees, so it works
-// without patching node_modules (no postinstall fragility on Vercel).
-interface GeminiRequestPart {
-  text?: string;
-  functionCall?: unknown;
-  functionResponse?: unknown;
-  thought_signature?: string;
-}
-
-interface GeminiRequestContent {
-  role?: string;
-  parts?: GeminiRequestPart[];
-}
-
-interface GeminiResponsePart {
-  text?: string;
-  functionCall?: unknown;
-  thoughtSignature?: string;
-}
-
-function isFunctionCallOnlyBlock(content: GeminiRequestContent): boolean {
-  if (!content) return false;
-  return (
-    content.role === "model" &&
-    Array.isArray(content.parts) &&
-    content.parts.length > 0 &&
-    content.parts.every((part) => Boolean(part.functionCall))
-  );
-}
-
-function createThoughtSignatureBridge() {
-  // One entry per model function-call response, in conversation order. Each
-  // response contributes exactly one batch; the batch carries the signature
-  // Gemini attached to its FIRST functionCall part (parallel siblings come back
-  // unsigned and stay unsigned).
-  const batches: Array<{ signature?: string }> = [];
-
-  return {
-    collect(result: unknown) {
-      const geminiResult = result as {
-        candidates?: Array<{ content?: { parts?: GeminiResponsePart[] } }>;
-      };
-      const parts = (geminiResult?.candidates ?? []).flatMap(
-        (candidate) => candidate?.content?.parts ?? []
-      );
-      if (parts.some((part) => part.functionCall)) {
-        const signature = parts.find(
-          (part) => part.functionCall && part.thoughtSignature
-        )?.thoughtSignature;
-        batches.push({ signature });
-        console.log(
-          `Captured Gemini thought_signature, batch #${batches.length}${
-            signature ? "" : " (none on first call)"
-          }.`
-        );
-      }
-    },
-
-    apply(body: unknown) {
-      const bodyWithContents = body as { contents?: GeminiRequestContent[] };
-      const contents = bodyWithContents?.contents ?? [];
-
-      // Normalize: merge consecutive single-functionCall model blocks (which
-      // came from one parallel response) back into a single "step" so the one
-      // thought_signature Gemini attached to the first call is valid for the
-      // whole block. Sequential steps are separated by functionResponse blocks,
-      // so they are never merged and each keeps its own signature.
-      const normalized: GeminiRequestContent[] = [];
-      for (const content of contents) {
-        const prev = normalized[normalized.length - 1];
-        if (isFunctionCallOnlyBlock(content) && isFunctionCallOnlyBlock(prev)) {
-          prev.parts!.push({ functionCall: content.parts![0].functionCall });
-        } else {
-          normalized.push({ ...content, parts: [...(content.parts ?? [])] });
-        }
-      }
-
-      // Replay each batch's signature onto the first functionCall part of the
-      // merged block that produced it. Blocks are aligned to batches from the
-      // tail so history trimming at the front of the conversation cannot
-      // scramble which signature belongs to which call.
-      const fcBlocks = normalized.filter(
-        (content) =>
-          content.role === "model" &&
-          (content.parts ?? []).some((part) => part.functionCall)
-      );
-      const needed = Math.min(fcBlocks.length, batches.length);
-      for (let i = 0; i < needed; i++) {
-        const block = fcBlocks[fcBlocks.length - 1 - i];
-        const batch = batches[batches.length - 1 - i];
-        const first = block.parts?.find((part) => part.functionCall);
-        if (first && batch.signature && !first.thought_signature) {
-          first.thought_signature = batch.signature;
-        }
-      }
-
-      bodyWithContents.contents = normalized;
-    },
-  };
-}
-
-async function directAiRequest(
-  model: DirectAiModel,
-  body: unknown,
-  bridge: ReturnType<typeof createThoughtSignatureBridge>
-) {
-  bridge.apply(body);
-
+async function directAiRequest(model: DirectAiModel, body: unknown) {
   const modelCopy = { ...model };
   model.onCall?.(modelCopy, body);
 
@@ -172,11 +59,7 @@ async function directAiRequest(
     headers,
     body: JSON.stringify(body),
   });
-  const result = await res.json();
-
-  bridge.collect(result);
-
-  return result;
+  return res.json();
 }
 
 interface AgentState {
@@ -243,12 +126,10 @@ export const processTask = inngest.createFunction(
       name: "code-agent",
       description: "An expert coding agent",
       system: PROMPT,
-      model: gemini({
-        ...geminiModelConfig,
+      model: openai({
+        ...groqModelConfig,
         defaultParameters: {
-          generationConfig: {
-            temperature: 0.1,
-          },
+          temperature: 0.1,
         },
       }),
       tools: [
@@ -359,17 +240,13 @@ export const processTask = inngest.createFunction(
       },
     });
 
-    const thoughtSignatureBridge = createThoughtSignatureBridge();
-
     (step.ai as unknown as {
       infer: (
         stepID: string,
         options: { model: DirectAiModel; body: unknown }
       ) => Promise<unknown>;
     }).infer = (stepID, options) =>
-      step.run(stepID, () =>
-        directAiRequest(options.model, options.body, thoughtSignatureBridge)
-      );
+      step.run(stepID, () => directAiRequest(options.model, options.body));
 
     let result: Awaited<ReturnType<typeof network.run>>;
 
@@ -442,14 +319,14 @@ export const processTask = inngest.createFunction(
       name: "fragment-title-generator",
       description: "Generates a short title for a code fragment",
       system: FRAGMENT_TITLE_PROMPT,
-      model: gemini(geminiModelConfig),
+      model: openai(groqModelConfig),
     });
 
     const responseGenerator = createAgent({
       name: "response-generator",
       description: "Generates a friendly response message for the user",
       system: RESPONSE_PROMPT,
-      model: gemini(geminiModelConfig),
+      model: openai(groqModelConfig),
     });
 
     const { output: fragmentTitleOutput } = await fragmentTitleGenerator.run(

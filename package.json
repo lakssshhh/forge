@@ -4,10 +4,10 @@
   "private": true,
   "scripts": {
     "dev": "cross-env NODE_OPTIONS=--no-experimental-webstorage next dev",
-    "build": "node scripts/patch-agent-kit.js && next build",
+    "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "postinstall": "node scripts/patch-agent-kit.js && prisma generate"
+    "postinstall": "prisma generate"
   },
   "dependencies": {
     "@base-ui/react": "^1.6.0",
