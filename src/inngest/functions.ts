@@ -39,7 +39,7 @@ interface DirectAiModel {
 // Free-tier Groq orgs cap tool-capable models at 8K tokens/min, and every
 // model request re-sends the full conversation, so 429s are common. Keep tool
 // payloads bounded and retry once with backoff on 429.
-const MAX_TOOL_OUTPUT_CHARS = 3000;
+const MAX_TOOL_OUTPUT_CHARS = 2000;
 
 function truncate(text: string, limit = MAX_TOOL_OUTPUT_CHARS) {
   if (text.length <= limit) return text;
@@ -96,6 +96,12 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
       continue;
     }
 
+    if (res.status === 429) {
+      throw new Error(
+        `Groq rate limited after ${MAX_ATTEMPTS} attempts: ${text.slice(0, 160)}`
+      );
+    }
+
     try {
       return JSON.parse(text);
     } catch {
@@ -110,7 +116,13 @@ interface AgentState {
 };
 
 export const processTask = inngest.createFunction(
-  { id: "process-task", triggers: [{ event: "app/task.created" }] },
+  {
+    id: "process-task",
+    triggers: [{ event: "app/task.created" }],
+    // Model requests run on Groq's free tier (8K TPM), so rate-limited steps
+    // can need many spaced retries before they fit into the token window.
+    retries: 10,
+  },
   async ({ event, step }) => {
 
     const sandboxId = await step.run("create-sandbox", async () => {
@@ -172,6 +184,7 @@ export const processTask = inngest.createFunction(
         ...groqModelConfig,
         defaultParameters: {
           temperature: 0.1,
+          max_completion_tokens: 4096,
         },
       }),
       tools: [
