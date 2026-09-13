@@ -26,6 +26,14 @@ const hfModelConfig = {
   baseUrl: "https://router.huggingface.co/v1/",
 };
 
+// Qwen2.5-Coder-32B-Instruct has no function-calling support on HF's router,
+// so the tool-driven code agent uses Qwen2.5-72B-Instruct (tool-capable)
+// while the lightweight one-shot generators keep the Coder model.
+const hfToolModelConfig = {
+  ...hfModelConfig,
+  model: "Qwen/Qwen2.5-72B-Instruct",
+};
+
 // Mirrors the direct-fetch branch in @inngest/agent-kit so model calls run
 // from the function's own runtime instead of Inngest Cloud's AI gateway,
 // which fails on this project's model providers.
@@ -181,7 +189,7 @@ export const processTask = inngest.createFunction(
       description: "An expert coding agent",
       system: PROMPT,
       model: openai({
-        ...hfModelConfig,
+        ...hfToolModelConfig,
         defaultParameters: {
           temperature: 0.1,
           max_tokens: 4096,
