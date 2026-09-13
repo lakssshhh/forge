@@ -19,11 +19,11 @@ You are an assistant that writes a short, friendly message to the user describin
 based on a technical summary. Respond with 1-2 sentences, conversational tone, no code, no markdown.
 `;
 
-// Shared Groq config so all 3 agents point at the same model deployment
-const groqModelConfig = {
-  model: "openai/gpt-oss-120b",
-  apiKey: process.env.GROQ_API_KEY!,
-  baseUrl: "https://api.groq.com/openai/v1/",
+// Shared Hugging Face config so all 3 agents point at the same model deployment
+const hfModelConfig = {
+  model: "Qwen/Qwen2.5-Coder-32B-Instruct",
+  apiKey: process.env.HUGGING_FACE_API_KEY!,
+  baseUrl: "https://api-inference.huggingface.co/v1/",
 };
 
 // Mirrors the direct-fetch branch in @inngest/agent-kit so model calls run
@@ -36,9 +36,9 @@ interface DirectAiModel {
   onCall?: (model: DirectAiModel, body: unknown) => void;
 }
 
-// Free-tier Groq orgs cap tool-capable models at 8K tokens/min, and every
-// model request re-sends the full conversation, so 429s are common. Keep tool
-// payloads bounded and retry once with backoff on 429.
+// HF Inference API cold-starts queued models, so requests can get 429/503
+// while the model builds load in a shared queue. Keep tool payloads bounded
+// and retry once with backoff on 429/503.
 const MAX_TOOL_OUTPUT_CHARS = 2000;
 
 function truncate(text: string, limit = MAX_TOOL_OUTPUT_CHARS) {
@@ -77,7 +77,7 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
 
     const text = await res.text();
 
-    if (res.status === 429 && attempt < MAX_ATTEMPTS - 1) {
+    if ((res.status === 429 || res.status === 503) && attempt < MAX_ATTEMPTS - 1) {
       const retryAfter = res.headers.get("retry-after");
       let waitMs = 25000;
       if (retryAfter) {
@@ -90,15 +90,15 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
       // Keeps the sleep inside one step.run well under Vercel's ~60s cap.
       waitMs = Math.min(waitMs + 1000, 30000);
       console.log(
-        `Groq rate limit hit; retrying in ${Math.round(waitMs / 1000)}s`
+        `Hugging Face rate limited/loading (${res.status}); retrying in ${Math.round(waitMs / 1000)}s`
       );
       await new Promise((r) => setTimeout(r, waitMs));
       continue;
     }
 
-    if (res.status === 429) {
+    if (res.status === 429 || res.status === 503) {
       throw new Error(
-        `Groq rate limited after ${MAX_ATTEMPTS} attempts: ${text.slice(0, 160)}`
+        `Hugging Face model unavailable after ${MAX_ATTEMPTS} attempts (${res.status}): ${text.slice(0, 160)}`
       );
     }
 
@@ -119,8 +119,8 @@ export const processTask = inngest.createFunction(
   {
     id: "process-task",
     triggers: [{ event: "app/task.created" }],
-    // Model requests run on Groq's free tier (8K TPM), so rate-limited steps
-    // can need many spaced retries before they fit into the token window.
+    // Qwen serves via HF's OpenAI-compatible endpoint, which reads max_tokens
+    // (not max_completion_tokens).
     retries: 10,
   },
   async ({ event, step }) => {
@@ -181,11 +181,11 @@ export const processTask = inngest.createFunction(
       description: "An expert coding agent",
       system: PROMPT,
       model: openai({
-        ...groqModelConfig,
+        ...hfModelConfig,
         defaultParameters: {
           temperature: 0.1,
-          max_completion_tokens: 4096,
-        },
+          max_tokens: 4096,
+        } as never,
       }),
       tools: [
         createTool({
@@ -374,14 +374,14 @@ export const processTask = inngest.createFunction(
       name: "fragment-title-generator",
       description: "Generates a short title for a code fragment",
       system: FRAGMENT_TITLE_PROMPT,
-      model: openai(groqModelConfig),
+      model: openai(hfModelConfig),
     });
 
     const responseGenerator = createAgent({
       name: "response-generator",
       description: "Generates a friendly response message for the user",
       system: RESPONSE_PROMPT,
-      model: openai(groqModelConfig),
+      model: openai(hfModelConfig),
     });
 
     const { output: fragmentTitleOutput } = await fragmentTitleGenerator.run(
