@@ -10,9 +10,12 @@
  *  1. Walks the project's source directories (default: "app", "components", "lib").
  *  2. For every .ts/.tsx file, checks whether it uses a React hook or a
  *     browser API.
- *  3. If it does and has no "use client" directive -> inserts one.
- *  4. If it has a malformed directive (e.g. bare `use client;` with no
- *     quotes, the earlier bug) -> rewrites it as `"use client";`.
+ *  3. Strips ANY "use client" directive found ANYWHERE in the file
+ *     (not just line 1) — models sometimes emit it mid-file, which Next.js
+ *     rejects as a build error even though the string itself is fine
+ *     syntactically.
+ *  4. If the file needs it -> reinserts a single, correctly-formed
+ *     "use client"; as the very first line.
  *  5. Never touches app/layout.tsx's client/server status automatically —
  *     if layout.tsx needs "use client", that's a real architecture problem,
  *     so it's reported as an ERROR, not silently patched.
@@ -46,10 +49,15 @@ const BROWSER_API_RE =
 const SERVER_ONLY_SIGNAL_RE =
   /\bexport\s+(async\s+)?function\s+generateMetadata\b|\bexport\s+const\s+metadata\b|\bexport\s+(async\s+)?function\s+generateStaticParams\b|^\s*await\s+/m;
 
-const QUOTED_DIRECTIVE_RE = /^\s*["']use client["'];?\s*$/;
-const BARE_DIRECTIVE_RE = /^\s*use\s+client\s*;?\s*$/;
+// Matches a directive-shaped line ANYWHERE in the file, not just line 1.
+// Line-anchored (^...$ with /m) so it only strips lines that are JUST the
+// directive, not e.g. a string that happens to contain "use client" as
+// part of a longer expression.
+const ANY_QUOTED_DIRECTIVE_LINE_RE = /^[ \t]*["']use client["'];?[ \t]*\r?\n?/gm;
+const ANY_BARE_DIRECTIVE_LINE_RE = /^[ \t]*use\s+client\s*;?[ \t]*\r?\n?/gm;
 
 let fixedCount = 0;
+let strippedStrayCount = 0;
 let conflictCount = 0;
 let errorCount = 0;
 const report = [];
@@ -72,57 +80,55 @@ function needsClientDirective(source) {
   return HOOK_RE.test(source) || BROWSER_API_RE.test(source);
 }
 
-function getFirstMeaningfulLineIndex(lines) {
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].trim() !== "") return i;
-  }
-  return -1;
+/**
+ * Removes every directive-shaped line anywhere in the source (quoted or
+ * bare), returning the cleaned source plus how many were found/removed.
+ */
+function stripAllDirectives(source) {
+  let strippedCount = 0;
+
+  let cleaned = source.replace(ANY_QUOTED_DIRECTIVE_LINE_RE, () => {
+    strippedCount++;
+    return "";
+  });
+  cleaned = cleaned.replace(ANY_BARE_DIRECTIVE_LINE_RE, () => {
+    strippedCount++;
+    return "";
+  });
+
+  return { cleaned, strippedCount };
 }
 
 function processFile(filePath) {
   const relPath = path.relative(ROOT, filePath);
   const original = fs.readFileSync(filePath, "utf8");
-  const lines = original.split("\n");
-  const firstIdx = getFirstMeaningfulLineIndex(lines);
-  const firstLine = firstIdx >= 0 ? lines[firstIdx] : "";
-
-  const hasQuotedDirective = firstIdx >= 0 && QUOTED_DIRECTIVE_RE.test(firstLine);
-  const hasBareDirective = firstIdx >= 0 && BARE_DIRECTIVE_RE.test(firstLine) && !hasQuotedDirective;
   const isLayout = /(^|\/)layout\.tsx$/.test(relPath);
-  const needsClient = needsClientDirective(original);
-  const looksServerOnly = SERVER_ONLY_SIGNAL_RE.test(original);
 
-  // Case 1: malformed bare directive -> rewrite with quotes, regardless of file type.
-  if (hasBareDirective) {
-    lines[firstIdx] = '"use client";';
-    fs.writeFileSync(filePath, lines.join("\n"), "utf8");
-    fixedCount++;
-    report.push(`FIXED  (malformed directive)  ${relPath}`);
-    return;
-  }
+  // Strip every directive occurrence, wherever it landed, first.
+  const { cleaned, strippedCount } = stripAllDirectives(original);
+  const hadAnyDirective = strippedCount > 0;
+  const hadMisplacedDirective =
+    strippedCount > 1 || (strippedCount === 1 && !/^\s*["']use client["'];?/.test(original));
 
-  // Case 2: layout.tsx must never be a client component.
+  const needsClient = needsClientDirective(cleaned);
+  const looksServerOnly = SERVER_ONLY_SIGNAL_RE.test(cleaned);
+
+  // Case 1: layout.tsx must never be a client component.
   if (isLayout) {
-    if (hasQuotedDirective || needsClient) {
+    if (hadAnyDirective || needsClient) {
       errorCount++;
       report.push(
         `ERROR  layout.tsx must remain a Server Component but ${
-          hasQuotedDirective ? 'has "use client"' : "uses a hook/browser API"
+          hadAnyDirective ? 'has a "use client" directive' : "uses a hook/browser API"
         }: ${relPath}`
       );
     }
     return;
   }
 
-  // Case 3: already correctly marked, nothing to do.
-  if (hasQuotedDirective) return;
-
-  // Case 4: doesn't need it, nothing to do.
-  if (!needsClient) return;
-
-  // Case 5: needs it, doesn't have it, but also looks like it has real
-  // server-only concerns -> flag as a conflict instead of guessing.
-  if (looksServerOnly) {
+  // Case 2: needs it, but also looks like it has real server-only
+  // concerns -> flag as a conflict instead of guessing.
+  if (needsClient && looksServerOnly) {
     conflictCount++;
     report.push(
       `CONFLICT  uses hooks/browser APIs AND server-only exports (generateMetadata/generateStaticParams/top-level await): ${relPath}`
@@ -130,12 +136,36 @@ function processFile(filePath) {
     return;
   }
 
-  // Case 6: straightforward miss -> auto-fix.
-  const insertion = firstIdx >= 0 && lines[firstIdx].trim() !== "" ? '"use client";\n\n' : '"use client";\n\n';
-  const newContent = insertion + original.replace(/^\s*\n/, "");
-  fs.writeFileSync(filePath, newContent, "utf8");
-  fixedCount++;
-  report.push(`FIXED  (missing directive)  ${relPath}`);
+  // Case 3: doesn't need the directive at all.
+  if (!needsClient) {
+    // If it had a stray directive anyway (e.g. leftover from a previous
+    // gen pass) but doesn't need one, drop it entirely and write back
+    // only if we actually changed anything.
+    if (hadAnyDirective && cleaned !== original) {
+      fs.writeFileSync(filePath, cleaned.replace(/^\n+/, ""), "utf8");
+      strippedStrayCount++;
+      report.push(`STRIPPED  (unneeded directive removed)  ${relPath}`);
+    }
+    return;
+  }
+
+  // Case 4: needs it. Reinsert a single, correctly-placed directive,
+  // regardless of whether the original had zero, one (misplaced), or
+  // multiple stray copies.
+  const body = cleaned.replace(/^\n+/, "");
+  const newContent = `"use client";\n\n${body}`;
+
+  if (newContent !== original) {
+    fs.writeFileSync(filePath, newContent, "utf8");
+    fixedCount++;
+    report.push(
+      hadMisplacedDirective
+        ? `FIXED  (misplaced directive corrected)  ${relPath}`
+        : hadAnyDirective
+        ? `FIXED  (malformed directive rewritten)  ${relPath}`
+        : `FIXED  (missing directive)  ${relPath}`
+    );
+  }
 }
 
 function main() {
@@ -154,7 +184,7 @@ function main() {
     report.forEach((line) => console.log(line));
   }
   console.log(
-    `\nSummary: ${fixedCount} auto-fixed, ${conflictCount} conflicts, ${errorCount} errors.`
+    `\nSummary: ${fixedCount} auto-fixed, ${strippedStrayCount} stray directives stripped, ${conflictCount} conflicts, ${errorCount} errors.`
   );
 
   if (conflictCount > 0 || errorCount > 0) {
