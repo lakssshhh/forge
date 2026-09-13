@@ -23,7 +23,7 @@ based on a technical summary. Respond with 1-2 sentences, conversational tone, n
 const hfModelConfig = {
   model: "Qwen/Qwen2.5-Coder-32B-Instruct",
   apiKey: process.env.HUGGING_FACE_API_KEY!,
-  baseUrl: "https://api-inference.huggingface.co/v1/",
+  baseUrl: "https://router.huggingface.co/v1/",
 };
 
 // Mirrors the direct-fetch branch in @inngest/agent-kit so model calls run
@@ -36,7 +36,7 @@ interface DirectAiModel {
   onCall?: (model: DirectAiModel, body: unknown) => void;
 }
 
-// HF Inference API cold-starts queued models, so requests can get 429/503
+// HF Inference router cold-starts queued models, so requests can get 429/503
 // while the model builds load in a shared queue. Keep tool payloads bounded
 // and retry once with backoff on 429/503.
 const MAX_TOOL_OUTPUT_CHARS = 2000;
