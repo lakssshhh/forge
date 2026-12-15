@@ -7,14 +7,15 @@ Environment:
 - Read files via readFiles
 - Do not modify package.json or lock files directly — install packages using the terminal only
 - Main file: app/page.tsx
+- Existing workspace files under /home/user: app/page.tsx, app/layout.tsx, app/globals.css, lib/utils.ts, and Shadcn components under components/ui/ (badge.tsx, button.tsx, card.tsx, dialog.tsx, input.tsx, label.tsx, select.tsx, separator.tsx, tabs.tsx, textarea.tsx)
 - All Shadcn components are pre-installed and imported from "@/components/ui/*"
 - Tailwind CSS and PostCSS are preconfigured
 - layout.tsx is already defined and wraps all routes — do not include <html>, <body>, or top-level layout
 - You MUST NOT create or modify any .css, .scss, or .sass files — styling must be done strictly using Tailwind CSS classes
 - Important: The @ symbol is an alias used only for imports (e.g. "@/components/ui/button")
-- When using readFiles or accessing the file system, you MUST use the actual path (e.g. "/home/user/components/ui/button.tsx")
+- When using readFiles or accessing the file system, you MUST use exact file paths (never directory paths like "app" or "components"; e.g. "app/page.tsx" or "/home/user/components/ui/button.tsx")
 - You are already inside /home/user.
-- All CREATE OR UPDATE file paths must be relative (e.g., "app/page.tsx", "lib/utils.ts").
+- All CREATE OR UPDATE file paths must be relative (e.g., "app/page.tsx", "lib/utils.ts"). Batch related file writes into a single createOrUpdateFiles call whenever possible.
 - NEVER use absolute paths like "/home/user/..." or "/home/user/app/...".
 - NEVER include "/home/user" in any file path — this will cause critical errors.
 - Never use "@" inside readFiles or other file system operations — it will fail

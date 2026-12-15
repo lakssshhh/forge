@@ -26,11 +26,11 @@ const openRouterModelConfig = {
   baseUrl: "https://openrouter.ai/api/v1/",
 };
 
-// Tool-driven coding agent uses a consistent free tool-capable model so
-// multi-turn tool calls keep stable formatting across the network loop.
+// Tool-driven coding agent uses a strong free tool-capable model so
+// multi-turn tool calls inspect valid files and emit complete code cleanly.
 const openRouterToolModelConfig = {
   ...openRouterModelConfig,
-  model: "nvidia/nemotron-3.5-lightning:free",
+  model: "nvidia/nemotron-3-ultra-550b-a55b:free",
 };
 
 // Mirrors the direct-fetch branch in @inngest/agent-kit so model calls run
@@ -70,20 +70,38 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
       headers["anthropic-version"] = "2023-06-01";
       break;
   }
-  const bodyStr = JSON.stringify(body);
+  let currentBody = body;
 
   const MAX_ATTEMPTS = 2;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     const res = await fetch(url.toString(), {
       method: "POST",
       headers,
-      body: bodyStr,
+      body: JSON.stringify(currentBody),
     });
     if (res.ok) return res.json();
 
     const text = await res.text();
 
     if ((res.status === 429 || res.status === 503) && attempt < MAX_ATTEMPTS - 1) {
+      const parsedBody =
+        typeof currentBody === "object" && currentBody !== null
+          ? (currentBody as Record<string, unknown>)
+          : null;
+      const canFallbackToAutoRouter =
+        url.hostname === "openrouter.ai" &&
+        parsedBody &&
+        parsedBody.model !== "openrouter/free";
+
+      if (canFallbackToAutoRouter) {
+        console.log(
+          `OpenRouter model ${String(parsedBody.model)} rate limited/unavailable (${res.status}); retrying with openrouter/free`
+        );
+        currentBody = { ...parsedBody, model: "openrouter/free" };
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
+
       const retryAfter = res.headers.get("retry-after");
       let waitMs = 25000;
       if (retryAfter) {
@@ -235,9 +253,11 @@ export const processTask = inngest.createFunction(
               }
             });
 
-            if (typeof newFiles === "object") {
+            if (newFiles && typeof newFiles === "object") {
               network.state.data.files = newFiles;
+              return `Updated ${files.length} file(s): ${files.map((f) => f.path).join(", ")}`;
             }
+            return String(newFiles ?? "Failed to update files");
           },
         }),
         createTool({
@@ -248,17 +268,17 @@ export const processTask = inngest.createFunction(
           }),
           handler: async ({ files }, { step }) => {
             return await step?.run("readFiles", async () => {
-              try {
-                const sandbox = await getSandbox(sandboxId);
-                const contents = [];
-                for (const file of files) {
+              const sandbox = await getSandbox(sandboxId);
+              const contents = [];
+              for (const file of files) {
+                try {
                   const content = await sandbox.files.read(file);
                   contents.push({ path: file, content: truncate(content, MAX_TOOL_OUTPUT_CHARS) });
+                } catch (e) {
+                  contents.push({ path: file, error: String(e) });
                 }
-                return JSON.stringify(contents);
-              } catch (e) {
-                return "Error: " + e;
               }
+              return JSON.stringify(contents);
             });
           },
         }),
@@ -266,6 +286,7 @@ export const processTask = inngest.createFunction(
       lifecycle: {
         onResponse: async ({ result, network }) => {
           const lastAssistantMessageText = lastAssistantTextMessageContent(result);
+          const hasToolCalls = result.output.some((m) => m.type === "tool_call");
 
           console.log("================================");
           console.log("Assistant Response:");
@@ -273,7 +294,8 @@ export const processTask = inngest.createFunction(
           console.log("================================");
 
           if (lastAssistantMessageText && network) {
-            if (lastAssistantMessageText.includes("<task_summary>")) {
+            const hasFiles = Object.keys(network.state.data.files || {}).length > 0;
+            if (lastAssistantMessageText.includes("<task_summary>") || (!hasToolCalls && hasFiles)) {
               network.state.data.summary = lastAssistantMessageText;
             }
           }
@@ -286,7 +308,7 @@ export const processTask = inngest.createFunction(
     const network = createNetwork<AgentState>({
       name: "coding-agent-network",
       agents: [codeAgent],
-      maxIter: 15,
+      maxIter: 25,
       defaultState: state,
       router: async ({ network }) => {
         const summary = network.state.data.summary;
@@ -370,27 +392,44 @@ export const processTask = inngest.createFunction(
       return result.stdout;
     });
 
+    const filePaths = Object.keys(result.state.data.files || {});
+    const effectiveSummary =
+      result.state.data.summary ||
+      (filePaths.length > 0
+        ? `Built Next.js application files: ${filePaths.join(", ")}`
+        : "");
+
     const fragmentTitleGenerator = createAgent({
       name: "fragment-title-generator",
       description: "Generates a short title for a code fragment",
       system: FRAGMENT_TITLE_PROMPT,
-      model: openai(openRouterModelConfig),
+      model: openai({
+        ...openRouterModelConfig,
+        defaultParameters: {
+          max_tokens: 1024,
+        } as never,
+      }),
     });
 
     const responseGenerator = createAgent({
       name: "response-generator",
       description: "Generates a friendly response message for the user",
       system: RESPONSE_PROMPT,
-      model: openai(openRouterModelConfig),
+      model: openai({
+        ...openRouterModelConfig,
+        defaultParameters: {
+          max_tokens: 1024,
+        } as never,
+      }),
     });
 
-    const { output: fragmentTitleOutput } = await fragmentTitleGenerator.run(
-      result.state.data.summary
-    );
+    const { output: fragmentTitleOutput } = effectiveSummary
+      ? await fragmentTitleGenerator.run(effectiveSummary)
+      : { output: [] };
 
-    const { output: responseOutput } = await responseGenerator.run(
-      result.state.data.summary
-    );
+    const { output: responseOutput } = effectiveSummary
+      ? await responseGenerator.run(effectiveSummary)
+      : { output: [] };
 
     const generateFragmentTitle = () => {
       if (fragmentTitleOutput[0]?.type !== "text") return "Generated App";
@@ -413,10 +452,15 @@ export const processTask = inngest.createFunction(
       return `https://${sandbox.getHost(3000)}`;
     });
 
-    // Check if agent completed successfully
-    const isError =
-      !result.state.data.summary ||
-      Object.keys(result.state.data.files || {}).length === 0;
+    // Check if agent completed successfully (files must exist; summary has fallback above)
+    const isError = filePaths.length === 0;
+
+    if (isError) {
+      console.error("Agent completed with error state:", {
+        hasSummary: !!result.state.data.summary,
+        fileCount: filePaths.length,
+      });
+    }
 
     await step.run("save-result", async () => {
       if (isError) {
