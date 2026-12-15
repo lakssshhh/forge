@@ -19,19 +19,18 @@ You are an assistant that writes a short, friendly message to the user describin
 based on a technical summary. Respond with 1-2 sentences, conversational tone, no code, no markdown.
 `;
 
-// Shared Hugging Face config so all 3 agents point at the same model deployment
-const hfModelConfig = {
-  model: "Qwen/Qwen2.5-Coder-32B-Instruct",
-  apiKey: process.env.HUGGING_FACE_API_KEY!,
-  baseUrl: "https://router.huggingface.co/v1/",
+// Shared OpenRouter config for lightweight one-shot generators
+const openRouterModelConfig = {
+  model: "openrouter/free",
+  apiKey: process.env.OPENROUTER_API_KEY!,
+  baseUrl: "https://openrouter.ai/api/v1/",
 };
 
-// Qwen2.5-Coder-32B-Instruct has no function-calling support on HF's router,
-// so the tool-driven code agent uses Qwen2.5-72B-Instruct (tool-capable)
-// while the lightweight one-shot generators keep the Coder model.
-const hfToolModelConfig = {
-  ...hfModelConfig,
-  model: "Qwen/Qwen2.5-72B-Instruct",
+// Tool-driven coding agent uses a consistent free tool-capable model so
+// multi-turn tool calls keep stable formatting across the network loop.
+const openRouterToolModelConfig = {
+  ...openRouterModelConfig,
+  model: "nvidia/nemotron-3.5-lightning:free",
 };
 
 // Mirrors the direct-fetch branch in @inngest/agent-kit so model calls run
@@ -44,9 +43,8 @@ interface DirectAiModel {
   onCall?: (model: DirectAiModel, body: unknown) => void;
 }
 
-// HF Inference router cold-starts queued models, so requests can get 429/503
-// while the model builds load in a shared queue. Keep tool payloads bounded
-// and retry once with backoff on 429/503.
+// Upstream free-tier providers can return 429/503 under burst load.
+// Keep tool payloads bounded and retry once with backoff on 429/503.
 const MAX_TOOL_OUTPUT_CHARS = 2000;
 
 function truncate(text: string, limit = MAX_TOOL_OUTPUT_CHARS) {
@@ -98,7 +96,7 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
       // Keeps the sleep inside one step.run well under Vercel's ~60s cap.
       waitMs = Math.min(waitMs + 1000, 30000);
       console.log(
-        `Hugging Face rate limited/loading (${res.status}); retrying in ${Math.round(waitMs / 1000)}s`
+        `AI provider rate limited/loading (${res.status}); retrying in ${Math.round(waitMs / 1000)}s`
       );
       await new Promise((r) => setTimeout(r, waitMs));
       continue;
@@ -106,15 +104,11 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
 
     if (res.status === 429 || res.status === 503) {
       throw new Error(
-        `Hugging Face model unavailable after ${MAX_ATTEMPTS} attempts (${res.status}): ${text.slice(0, 160)}`
+        `AI provider unavailable after ${MAX_ATTEMPTS} attempts (${res.status}): ${text.slice(0, 160)}`
       );
     }
 
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new Error(`AI request failed (${res.status}): ${text.slice(0, 200)}`);
-    }
+    throw new Error(`AI request failed (${res.status}): ${text.slice(0, 300)}`);
   }
 }
 
@@ -127,8 +121,6 @@ export const processTask = inngest.createFunction(
   {
     id: "process-task",
     triggers: [{ event: "app/task.created" }],
-    // Qwen serves via HF's OpenAI-compatible endpoint, which reads max_tokens
-    // (not max_completion_tokens).
     retries: 10,
   },
   async ({ event, step }) => {
@@ -189,7 +181,7 @@ export const processTask = inngest.createFunction(
       description: "An expert coding agent",
       system: PROMPT,
       model: openai({
-        ...hfToolModelConfig,
+        ...openRouterToolModelConfig,
         defaultParameters: {
           temperature: 0.1,
           max_tokens: 4096,
@@ -382,14 +374,14 @@ export const processTask = inngest.createFunction(
       name: "fragment-title-generator",
       description: "Generates a short title for a code fragment",
       system: FRAGMENT_TITLE_PROMPT,
-      model: openai(hfModelConfig),
+      model: openai(openRouterModelConfig),
     });
 
     const responseGenerator = createAgent({
       name: "response-generator",
       description: "Generates a friendly response message for the user",
       system: RESPONSE_PROMPT,
-      model: openai(hfModelConfig),
+      model: openai(openRouterModelConfig),
     });
 
     const { output: fragmentTitleOutput } = await fragmentTitleGenerator.run(
