@@ -26,12 +26,14 @@ const openRouterModelConfig = {
   baseUrl: "https://openrouter.ai/api/v1/",
 };
 
-// Tool-driven coding agent uses a strong free tool-capable model so
+// Tool-driven coding agent uses a strong, healthy free tool-capable model so
 // multi-turn tool calls inspect valid files and emit complete code cleanly.
 const openRouterToolModelConfig = {
   ...openRouterModelConfig,
-  model: "nvidia/nemotron-3-ultra-550b-a55b:free",
+  model: "nvidia/nemotron-3.5-super-vl:free",
 };
+
+const AI_REQUEST_TIMEOUT_MS = 60_000;
 
 // Mirrors the direct-fetch branch in @inngest/agent-kit so model calls run
 // from the function's own runtime instead of Inngest Cloud's AI gateway,
@@ -74,11 +76,29 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
 
   const MAX_ATTEMPTS = 2;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    const res = await fetch(url.toString(), {
-      method: "POST",
-      headers,
-      body: JSON.stringify(currentBody),
-    });
+    let res: Response;
+    try {
+      res = await fetch(url.toString(), {
+        method: "POST",
+        headers,
+        body: JSON.stringify(currentBody),
+        signal: AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS),
+      });
+    } catch (err) {
+      const isTimeout =
+        err instanceof Error &&
+        (err.name === "TimeoutError" || err.name === "AbortError");
+      if (isTimeout && attempt < MAX_ATTEMPTS - 1) {
+        console.log(
+          `AI request timed out after ${AI_REQUEST_TIMEOUT_MS / 1000}s; retrying`
+        );
+        await new Promise((r) => setTimeout(r, 2000));
+        continue;
+      }
+      throw new Error(
+        `AI request failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
     if (res.ok) return res.json();
 
     const text = await res.text();
@@ -202,7 +222,7 @@ export const processTask = inngest.createFunction(
         ...openRouterToolModelConfig,
         defaultParameters: {
           temperature: 0.1,
-          max_tokens: 4096,
+          max_tokens: 16384,
         } as never,
       }),
       tools: [
@@ -239,11 +259,20 @@ export const processTask = inngest.createFunction(
             })),
           }),
           handler: async ({ files }, { step, network }: Tool.Options<AgentState>) => {
+            if (!Array.isArray(files) || files.length === 0) {
+              return "Error: files must be a non-empty array of { path, content }";
+            }
+
+            const normalizedFiles = files.map((file) => ({
+              path: file.path.replace(/^\/home\/user\/+/, "").replace(/^\/+/, ""),
+              content: file.content,
+            }));
+
             const newFiles = await step?.run("createOrUpdateFiles", async () => {
               try {
-                const updatedFiles = network.state.data.files || {};
+                const updatedFiles = { ...(network.state.data.files || {}) };
                 const sandbox = await getSandbox(sandboxId);
-                for (const file of files) {
+                for (const file of normalizedFiles) {
                   await sandbox.files.write(file.path, file.content);
                   updatedFiles[file.path] = file.content;
                 }
@@ -255,7 +284,7 @@ export const processTask = inngest.createFunction(
 
             if (newFiles && typeof newFiles === "object") {
               network.state.data.files = newFiles;
-              return `Updated ${files.length} file(s): ${files.map((f) => f.path).join(", ")}`;
+              return `Updated ${normalizedFiles.length} file(s): ${normalizedFiles.map((f) => f.path).join(", ")}`;
             }
             return String(newFiles ?? "Failed to update files");
           },
@@ -313,6 +342,18 @@ export const processTask = inngest.createFunction(
       router: async ({ network }) => {
         const summary = network.state.data.summary;
         if (summary) return;
+
+        // Avoid burning maxIter turns if the model repeatedly replies with plain text and writes no files
+        const hasFiles = Object.keys(network.state.data.files || {}).length > 0;
+        const recentResults = network.state.results.slice(-2);
+        if (
+          !hasFiles &&
+          recentResults.length >= 2 &&
+          recentResults.every((r) => !r.output.some((m) => m.type === "tool_call"))
+        ) {
+          return;
+        }
+
         return codeAgent;
       },
     });
@@ -423,13 +464,21 @@ export const processTask = inngest.createFunction(
       }),
     });
 
-    const { output: fragmentTitleOutput } = effectiveSummary
-      ? await fragmentTitleGenerator.run(effectiveSummary)
-      : { output: [] };
+    let fragmentTitleOutput: Awaited<ReturnType<typeof fragmentTitleGenerator.run>>["output"] = [];
+    let responseOutput: Awaited<ReturnType<typeof responseGenerator.run>>["output"] = [];
 
-    const { output: responseOutput } = effectiveSummary
-      ? await responseGenerator.run(effectiveSummary)
-      : { output: [] };
+    if (effectiveSummary) {
+      try {
+        ({ output: fragmentTitleOutput } = await fragmentTitleGenerator.run(effectiveSummary));
+      } catch (err) {
+        console.warn("fragmentTitleGenerator failed; using default title:", err);
+      }
+      try {
+        ({ output: responseOutput } = await responseGenerator.run(effectiveSummary));
+      } catch (err) {
+        console.warn("responseGenerator failed; using default response:", err);
+      }
+    }
 
     const generateFragmentTitle = () => {
       if (fragmentTitleOutput[0]?.type !== "text") return "Generated App";
