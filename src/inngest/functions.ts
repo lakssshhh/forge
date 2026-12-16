@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Sandbox } from 'e2b';
+import { NonRetriableError } from "inngest";
 import { openai, createAgent, createTool, createNetwork, type Tool, createState, type Message } from '@inngest/agent-kit';
 import { inngest } from "./client";
 import { getSandbox, lastAssistantTextMessageContent } from './utils';
@@ -33,7 +34,9 @@ const openRouterToolModelConfig = {
   model: "nvidia/nemotron-3.5-super-vl:free",
 };
 
-const AI_REQUEST_TIMEOUT_MS = 60_000;
+// Keep each step.run safely under Vercel's 60s function timeout cap.
+const AI_REQUEST_TIMEOUT_MS = 40_000;
+const AI_STEP_BUDGET_MS = 50_000;
 
 // Mirrors the direct-fetch branch in @inngest/agent-kit so model calls run
 // from the function's own runtime instead of Inngest Cloud's AI gateway,
@@ -74,26 +77,31 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
   }
   let currentBody = body;
 
+  const startedAt = Date.now();
   const MAX_ATTEMPTS = 2;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+    const remainingBudgetMs = AI_STEP_BUDGET_MS - (Date.now() - startedAt);
+    const requestTimeoutMs = Math.min(AI_REQUEST_TIMEOUT_MS, remainingBudgetMs);
+    if (requestTimeoutMs < 5_000) {
+      throw new Error("AI request step time budget exhausted");
+    }
+
     let res: Response;
     try {
       res = await fetch(url.toString(), {
         method: "POST",
         headers,
         body: JSON.stringify(currentBody),
-        signal: AbortSignal.timeout(AI_REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(requestTimeoutMs),
       });
     } catch (err) {
       const isTimeout =
         err instanceof Error &&
         (err.name === "TimeoutError" || err.name === "AbortError");
-      if (isTimeout && attempt < MAX_ATTEMPTS - 1) {
-        console.log(
-          `AI request timed out after ${AI_REQUEST_TIMEOUT_MS / 1000}s; retrying`
+      if (isTimeout) {
+        throw new Error(
+          `AI request timed out after ${Math.round(requestTimeoutMs / 1000)}s`
         );
-        await new Promise((r) => setTimeout(r, 2000));
-        continue;
       }
       throw new Error(
         `AI request failed: ${err instanceof Error ? err.message : String(err)}`
@@ -102,6 +110,17 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
     if (res.ok) return res.json();
 
     const text = await res.text();
+
+    if (
+      res.status === 401 ||
+      res.status === 402 ||
+      res.status === 403 ||
+      (res.status === 429 && /free-models-per-day|quota|insufficient|credit/i.test(text))
+    ) {
+      throw new NonRetriableError(
+        `AI provider quota/auth error (${res.status}): ${text.slice(0, 240)}`
+      );
+    }
 
     if ((res.status === 429 || res.status === 503) && attempt < MAX_ATTEMPTS - 1) {
       const parsedBody =
@@ -118,12 +137,12 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
           `OpenRouter model ${String(parsedBody.model)} rate limited/unavailable (${res.status}); retrying with openrouter/free`
         );
         currentBody = { ...parsedBody, model: "openrouter/free" };
-        await new Promise((r) => setTimeout(r, 2000));
+        await new Promise((r) => setTimeout(r, 1500));
         continue;
       }
 
       const retryAfter = res.headers.get("retry-after");
-      let waitMs = 25000;
+      let waitMs = 5000;
       if (retryAfter) {
         const seconds = Number(retryAfter);
         if (!Number.isNaN(seconds)) waitMs = seconds * 1000;
@@ -131,8 +150,8 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
         const match = text.match(/try again in ([\d.]+)s/i);
         if (match) waitMs = Math.ceil(Number(match[1]) * 1000);
       }
-      // Keeps the sleep inside one step.run well under Vercel's ~60s cap.
-      waitMs = Math.min(waitMs + 1000, 30000);
+      // Keep the sleep plus second attempt well under Vercel's 60s function cap.
+      waitMs = Math.min(waitMs + 500, 5000);
       console.log(
         `AI provider rate limited/loading (${res.status}); retrying in ${Math.round(waitMs / 1000)}s`
       );
@@ -159,7 +178,32 @@ export const processTask = inngest.createFunction(
   {
     id: "process-task",
     triggers: [{ event: "app/task.created" }],
-    retries: 10,
+    retries: 2,
+    onFailure: async ({ event, error, step }) => {
+      const projectId = (event.data.event?.data as { projectId?: string } | undefined)?.projectId;
+      console.error("process-task failed permanently:", error);
+      if (!projectId) return;
+
+      await step.run("save-permanent-error", async () => {
+        const latest = await prisma.message.findFirst({
+          where: { projectId },
+          orderBy: { createdAt: "desc" },
+        });
+        if (latest?.role === "ASSISTANT") return latest;
+
+        const isQuotaError = /free-models-per-day|quota|credit|402/i.test(error.message);
+        return await prisma.message.create({
+          data: {
+            projectId,
+            content: isQuotaError
+              ? "AI provider daily free quota reached. Please try again later or upgrade your API key."
+              : "Something went wrong. Please try again.",
+            role: "ASSISTANT",
+            type: "ERROR",
+          },
+        });
+      });
+    },
   },
   async ({ event, step }) => {
 
@@ -170,10 +214,18 @@ export const processTask = inngest.createFunction(
       return sandbox.sandboxId;
     });
 
-    await step.run("start-dev-server", async () => {
+    await step.run("launch-dev-server", async () => {
       const sandbox = await getSandbox(sandboxId);
-      sandbox.commands.run('bash /compile_page.sh', { timeoutMs: 0 }).catch(() => {});
-      await new Promise(r => setTimeout(r, 30000));
+      await sandbox.commands.run('bash /compile_page.sh', {
+        background: true,
+        timeoutMs: 0,
+      });
+    });
+
+    await step.sleep("wait-for-dev-server", "25s");
+
+    await step.run("check-dev-server", async () => {
+      const sandbox = await getSandbox(sandboxId);
       const check = await sandbox.commands.run(
         'curl -s -o /dev/null -w "%{http_code}" http://localhost:3000',
         { timeoutMs: 10000 }
