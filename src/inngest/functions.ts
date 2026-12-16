@@ -29,9 +29,10 @@ const openRouterModelConfig = {
 
 // Tool-driven coding agent uses a strong, healthy free tool-capable model so
 // multi-turn tool calls inspect valid files and emit complete code cleanly.
+// Allow override via OPENROUTER_TOOL_MODEL for easy model swaps/testing.
 const openRouterToolModelConfig = {
   ...openRouterModelConfig,
-  model: "nvidia/nemotron-3.5-super-vl:free",
+  model: process.env.OPENROUTER_TOOL_MODEL || "nvidia/nemotron-3.5-super-vl:free",
 };
 
 // Keep each step.run safely under Vercel's 60s function timeout cap.
@@ -122,7 +123,7 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
       );
     }
 
-    if ((res.status === 429 || res.status === 503) && attempt < MAX_ATTEMPTS - 1) {
+    if ((res.status === 429 || res.status === 503 || res.status === 404) && attempt < MAX_ATTEMPTS - 1) {
       const parsedBody =
         typeof currentBody === "object" && currentBody !== null
           ? (currentBody as Record<string, unknown>)
@@ -134,7 +135,7 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
 
       if (canFallbackToAutoRouter) {
         console.log(
-          `OpenRouter model ${String(parsedBody.model)} rate limited/unavailable (${res.status}); retrying with openrouter/free`
+          `OpenRouter model ${String(parsedBody.model)} unavailable/rate-limited (${res.status}); retrying with openrouter/free`
         );
         currentBody = { ...parsedBody, model: "openrouter/free" };
         await new Promise((r) => setTimeout(r, 1500));
@@ -174,6 +175,22 @@ interface AgentState {
   files: { [path: string]: string };
 };
 
+function formatTaskErrorMessage(err: unknown) {
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof err === "string"
+        ? err
+        : JSON.stringify(err ?? "");
+  if (/free-models-per-day|quota|insufficient|credit|402/i.test(message)) {
+    return "AI provider daily free quota reached. Please try again after the daily reset or add OpenRouter credits.";
+  }
+  if (/SandboxNotFoundError|Paused sandbox .* not found/i.test(message)) {
+    return "The code sandbox expired before the task finished. Please try again.";
+  }
+  return "Something went wrong. Please try again.";
+}
+
 export const processTask = inngest.createFunction(
   {
     id: "process-task",
@@ -191,13 +208,10 @@ export const processTask = inngest.createFunction(
         });
         if (latest?.role === "ASSISTANT") return latest;
 
-        const isQuotaError = /free-models-per-day|quota|credit|402/i.test(error.message);
         return await prisma.message.create({
           data: {
             projectId,
-            content: isQuotaError
-              ? "AI provider daily free quota reached. Please try again later or upgrade your API key."
-              : "Something went wrong. Please try again.",
+            content: formatTaskErrorMessage(error),
             role: "ASSISTANT",
             type: "ERROR",
           },
@@ -436,7 +450,7 @@ export const processTask = inngest.createFunction(
         return await prisma.message.create({
           data: {
             projectId: event.data.projectId,
-            content: "Something went wrong. Please try again.",
+            content: formatTaskErrorMessage(error),
             role: "ASSISTANT",
             type: "ERROR",
           },
