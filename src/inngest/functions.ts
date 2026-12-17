@@ -36,8 +36,8 @@ const openRouterToolModelConfig = {
 };
 
 // Keep each step.run safely under Vercel's 60s function timeout cap.
-const AI_REQUEST_TIMEOUT_MS = 40_000;
-const AI_STEP_BUDGET_MS = 50_000;
+const AI_REQUEST_TIMEOUT_MS = Number(process.env.AI_REQUEST_TIMEOUT_MS) || 50_000;
+const AI_STEP_BUDGET_MS = Number(process.env.AI_STEP_BUDGET_MS) || 55_000;
 
 // Mirrors the direct-fetch branch in @inngest/agent-kit so model calls run
 // from the function's own runtime instead of Inngest Cloud's AI gateway,
@@ -97,12 +97,15 @@ async function directAiRequest(model: DirectAiModel, body: unknown) {
       });
     } catch (err) {
       const isTimeout =
-        err instanceof Error &&
-        (err.name === "TimeoutError" || err.name === "AbortError");
+        (err instanceof Error &&
+          (err.name === "TimeoutError" || err.name === "AbortError")) ||
+        (err instanceof DOMException && err.name === "TimeoutError");
       if (isTimeout) {
-        throw new Error(
+        const timeoutErr = new Error(
           `AI request timed out after ${Math.round(requestTimeoutMs / 1000)}s`
         );
+        (timeoutErr as Error & { name: string }).name = "TimeoutError";
+        throw timeoutErr;
       }
       throw new Error(
         `AI request failed: ${err instanceof Error ? err.message : String(err)}`
@@ -446,11 +449,17 @@ export const processTask = inngest.createFunction(
     } catch (error) {
       console.error("Network run failed:", error);
 
+      const normalizedError =
+        error instanceof Error &&
+        (error.name === "TimeoutError" || /timed? ?out|aborted due to timeout/i.test(error.message))
+          ? new Error(`Generation timed out. ${error.message}`)
+          : error;
+
       await step.run("save-error-result", async () => {
         return await prisma.message.create({
           data: {
             projectId: event.data.projectId,
-            content: formatTaskErrorMessage(error),
+            content: formatTaskErrorMessage(normalizedError),
             role: "ASSISTANT",
             type: "ERROR",
           },
@@ -459,7 +468,7 @@ export const processTask = inngest.createFunction(
 
       return {
         sandboxId,
-        error: error instanceof Error ? error.message : "Unknown error",
+        error: normalizedError instanceof Error ? normalizedError.message : "Unknown error",
         message: `Task ${event.data.id} failed`,
       };
     }
