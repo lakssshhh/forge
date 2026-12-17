@@ -27,12 +27,12 @@ const openRouterModelConfig = {
   baseUrl: "https://openrouter.ai/api/v1/",
 };
 
-// Tool-driven coding agent uses a strong, healthy free tool-capable model so
-// multi-turn tool calls inspect valid files and emit complete code cleanly.
+// Tool-driven coding agent uses a free tool-capable model so multi-turn tool
+// calls inspect valid files and emit complete code cleanly.
 // Allow override via OPENROUTER_TOOL_MODEL for easy model swaps/testing.
 const openRouterToolModelConfig = {
   ...openRouterModelConfig,
-  model: process.env.OPENROUTER_TOOL_MODEL || "nvidia/nemotron-3.5-super-vl:free",
+  model: process.env.OPENROUTER_TOOL_MODEL || "nvidia/nemotron-3.5-lightning:free",
 };
 
 // Keep each step.run safely under Vercel's 60s function timeout cap.
